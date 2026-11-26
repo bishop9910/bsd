@@ -4,5 +4,13 @@
     "curl",
     "openssl",
     "fmt"
-  ]
+  ],
+  "features": {
+    "magnet": {
+      "description": "BitTorrent engine, adds magnet link support to bsd_core (libtorrent)",
+      "dependencies": [
+        "libtorrent"
+      ]
+    }
+  }
 }

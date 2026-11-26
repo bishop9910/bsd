@@ -59,6 +59,11 @@ namespace {
     log_line(BSD_LOG_DEBUG, "checksums       = " + (o.checksums.empty() ? std::string("(none)") : "[" + join(o.checksums) + "]"));
     log_line(BSD_LOG_DEBUG, "silent          = " + std::string(o.silent ? "true" : "false"));
     log_line(BSD_LOG_DEBUG, "log_file        = " + (o.log_file.empty() ? std::string("(console only)") : o.log_file));
+    log_line(BSD_LOG_DEBUG, "bt_listen_port  = " + (o.bt_listen_port == 0 ? std::string("(random)") : std::to_string(o.bt_listen_port)));
+    log_line(BSD_LOG_DEBUG, "bt_max_conns    = " + std::to_string(o.bt_max_connections));
+    log_line(BSD_LOG_DEBUG, "bt_dht          = " + std::string(o.bt_enable_dht ? "true" : "false"));
+    log_line(BSD_LOG_DEBUG, "bt_meta_timeout = " + (o.bt_metadata_timeout == 0 ? std::string("(forever)") : std::to_string(o.bt_metadata_timeout) + "s"));
+    log_line(BSD_LOG_DEBUG, "bt_save_path    = " + (o.bt_save_path.empty() ? std::string("(dir)") : o.bt_save_path));
     log_line(BSD_LOG_DEBUG, "===================");
   }
 
@@ -74,6 +79,14 @@ extern "C" void cli_progress_cb(void* user, uint64_t downloaded, uint64_t total,
                                 double bytes_per_second, int finished) {
   auto* state = static_cast<ProgressState*>(user);
   state->started = true;
+
+  // A magnet link only knows the payload size once its metadata arrived.
+  if (!finished && total == 0) {
+    std::fprintf(stderr, "\r fetching metadata...  %s/s            ",
+                 human_size(bytes_per_second).c_str());
+    std::fflush(stderr);
+    return;
+  }
 
   const double pct = total > 0
                    ? 100.0 * static_cast<double>(downloaded) / static_cast<double>(total)
@@ -158,6 +171,12 @@ int main(int argc, char** argv) {
   core_options.headers = header_ptrs.empty() ? nullptr : header_ptrs.data();
   core_options.header_count = header_ptrs.size();
 
+  core_options.bt_listen_port = opts.bt_listen_port;
+  core_options.bt_max_connections = opts.bt_max_connections;
+  core_options.bt_enable_dht = opts.bt_enable_dht ? 1 : 0;
+  core_options.bt_metadata_timeout_seconds = opts.bt_metadata_timeout;
+  core_options.bt_save_path = opts.bt_save_path.empty() ? nullptr : opts.bt_save_path.c_str();
+
   bsd_handle* handle = bsd_handle_create(&core_options);
   if (!handle) {
     log_line(BSD_LOG_ERROR, std::string("failed to create download handle: ") + bsd_last_error());
@@ -165,6 +184,7 @@ int main(int argc, char** argv) {
   }
 
   std::size_t failed = 0;
+  bool        unsupported = false;
 
   for (std::size_t i = 0; i < opts.urls.size(); ++i) {
     const std::string& url = opts.urls[i];
@@ -204,6 +224,12 @@ int main(int argc, char** argv) {
         break;
       }
 
+      if (rc == BSD_ERROR_UNSUPPORTED) {
+        unsupported = true;
+        log_line(BSD_LOG_ERROR, "this build has no BitTorrent engine: " + error);
+        break;
+      }
+
       if (rc == BSD_ERROR_RETRYABLE) {
         log_line(BSD_LOG_WARN,
                  "attempt " + std::to_string(attempt + 1) + "/" +
@@ -230,5 +256,5 @@ int main(int argc, char** argv) {
   bsd_handle_destroy(handle);
 
   log_line(BSD_LOG_INFO, "all done");
-  return failed == 0 ? 0 : 1;
+  return failed == 0 ? 0 : (unsupported ? 5 : 1);
 }

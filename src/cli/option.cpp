@@ -42,7 +42,8 @@ namespace BSD_CORE {
    Options opts;
 
    // ---- URL参数 ----
-   app.add_option("url", opts.urls, "Download URL(multiple)")
+   app.add_option("url", opts.urls,
+                  "Download URL(multiple): http(s)://, magnet:?xt=... or a local .torrent file")
       ->required()
       ->expected(-1);   // 收 1 到 N 个
 
@@ -70,6 +71,23 @@ namespace BSD_CORE {
    app.add_option("--user-agent", opts.user_agent, "User-Agent");
    app.add_option("--checksum",   opts.checksums,   "Checksum, format type:hash(multiple)");
 
+   // ---- BitTorrent ----
+   bool no_dht = false;
+   app.add_option("--bt-listen-port", opts.bt_listen_port,
+                  "BitTorrent listen port, 0 = pick a free one")
+      ->default_val(0)
+      ->check(CLI::Range(0, 65535));
+   app.add_option("--bt-max-connections", opts.bt_max_connections,
+                  "BitTorrent max peer connections")
+      ->default_val(200)
+      ->check(CLI::Range(8, 2000));
+   app.add_flag("--no-bt-dht", no_dht, "Disable DHT for magnet links (trackers only)");
+   app.add_option("--bt-metadata-timeout", opts.bt_metadata_timeout,
+                  "Give up after N seconds without magnet metadata, 0 = wait forever")
+      ->default_val(0);
+   app.add_option("--bt-save-path", opts.bt_save_path,
+                  "Save path for torrents, defaults to --dir");
+
    // ---- 日志 ----
    app.add_flag("-s,--silent",      opts.silent,   "Silent mode, no output");
    app.add_option("--log-file",     opts.log_file, "Write log to file");
@@ -77,6 +95,7 @@ namespace BSD_CORE {
    try {
       app.parse(argc, argv);
       opts.limit_rate_bytes = parse_size(opts.limit_rate);
+      opts.bt_enable_dht = !no_dht;
    } catch (const CLI::ParseError& e) {
       app.exit(e);
       return std::nullopt;

@@ -23,6 +23,13 @@ namespace BSD_CORE {
     std::vector<std::string> checksums;
     bool                     silent   = false;
     std::string              log_file;
+
+    // BitTorrent (magnet links)
+    int                      bt_listen_port = 0;
+    int                      bt_max_connections = 200;
+    bool                     bt_enable_dht = true;
+    int                      bt_metadata_timeout = 0;
+    std::string              bt_save_path;
   };
 
 
