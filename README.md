@@ -1,26 +1,27 @@
 # BSD Downloader
 
-一个用 C++20 写的多线程下载器，支持 HTTP/HTTPS 与 BitTorrent（磁力链接、`.torrent` 种子文件）两种引擎，HTTP 侧支持断点续传、分片下载、哈希校验、全局限速、代理。
+一个用 C++20 写的多线程下载器，HTTP/HTTPS 与 BitTorrent（磁力链接、`.torrent` 种子文件）是两个独立引擎，各自编译成一个动态库；CLI 负责按 URL 选择引擎。HTTP 侧支持断点续传、分片下载、哈希校验、全局限速、代理。
 
-项目拆成两部分：
+项目拆成三部分：
 
-- **`bsd_core`** —— 下载核心，编译为 `bsd_core.dll`（Windows）/ `libbsd_core.so`（Linux、macOS），只暴露 [`include/bsd/bsd_core.h`](include/bsd/bsd_core.h) 里的 `extern "C"` C API，方便被 GUI 或其它调用方嵌入。
-- **`bsd`** —— 命令行客户端，用 CLI11 解析参数，只通过 C API 调用核心，不直接依赖 libcurl / fmt / CLI11 的 C++ 接口。
+- **`bsd_core`** —— HTTP/HTTPS 引擎，编译为 `bsd_core.dll`（Windows）/ `libbsd_core.so`（Linux、macOS），只暴露 [`include/bsd/bsd_core.h`](include/bsd/bsd_core.h) 里的 `extern "C"` C API。不依赖 libtorrent，单独拿出来就能用。
+- **`bsd_bt`** —— BitTorrent 引擎，编译为 `bsd_bt.dll` / `libbsd_bt.so`，只暴露 [`include/bsd/bsd_bt.h`](include/bsd/bsd_bt.h) 里的 C API。不依赖 `bsd_core`，链接 libtorrent，单独拿出来就能用；只有启用 `magnet` feature 时才产出。
+- **`bsd`** —— 命令行客户端，用 CLI11 解析参数，同时链接两个 DLL，按 URL 决定把任务交给谁。
 
-核心内部是**双引擎**结构：`bsd_download()` 按 URL 判断协议，HTTP/HTTPS 走原来的 libcurl + 线程池引擎，`magnet:` 链接或本地 `.torrent` 种子文件走可选的 libtorrent 引擎，两者共用同一套进度回调、取消语义和返回码。
+两个 DLL 各自持有自己的进度回调、取消入口和日志开关，互不依赖；想让 GUI 同时支持两种协议，就同时带两个 DLL，并在调用方做同样的协议判断（磁力链接 / 本地 `.torrent` → `bsd_bt`，其余 → `bsd_core`）。
 
 ## 特性
 
-- **双引擎** —— HTTP/HTTPS 与 BitTorrent（磁力链接 / `.torrent` 种子文件）由同一个 C API 调度，调用方不用区分
+- **双引擎、双 DLL** —— HTTP 与 BitTorrent 分属 `bsd_core` / `bsd_bt`，可单独发布、单独链接；CLI 同时带两个并负责调度
 - **多线程分片下载** —— 按线程数与文件大小自适应切片，多个 worker 并发下载
 - **核心 / CLI 分离** —— 核心是动态库 + 纯 C 接口，CLI 只是它的一个调用方，可以另写 GUI
 - **断点续传** —— 中断后 `-c` 从上次进度继续，靠 `.meta` + ETag/Last-Modified 校验服务器文件是否变化
 - **哈希校验** —— 支持 `md5` / `sha1` / `sha256` / `sha512`，校验失败自动删除
 - **重试机制** —— 网络类错误由调用方重试，指数退避
-- **全局限速** —— `--limit-rate` 限制所有线程的合计速率，而不是每条连接；磁力下载时同一参数限制 BT 会话总速率
+- **全局限速** —— `--limit-rate` 限制所有线程的合计速率，而不是每条连接；BT 引擎用同一参数限制会话总速率
 - **自适应分片** —— 分片数与分片大小由线程数和文件大小决定，尽量让所有 worker 都有活干、减少尾部空等
 - **代理** —— 支持 HTTP/HTTPS 代理
-- **进度回调** —— 核心每 500ms 回调一次进度，CLI 用它画进度条，GUI 可以直接拿数据
+- **进度回调** —— 每 500ms 回调一次进度，CLI 用它画进度条，GUI 可以直接拿数据
 - **静默模式** —— `-s` 关闭所有输出
 - **日志文件 / 日志回调** —— 可选写入日志文件，GUI 可注册日志回调
 - **自定义请求头** —— `-H` 可重复添加
@@ -36,10 +37,10 @@ vcpkg 依赖：
 
 - [`libcurl`](https://curl.se/libcurl/) —— HTTP 客户端
 - [`OpenSSL`](https://www.openssl.org/) —— 哈希计算
-- `fmt` —— 日志格式化
-- [`CLI11`](https://github.com/CLIUtils/CLI11) —— 仅 CLI 使用，核心库不依赖它
+- `fmt` —— 日志格式化（两个引擎都用）
+- [`CLI11`](https://github.com/CLIUtils/CLI11) —— 仅 CLI 使用
 - `zlib` —— 间接依赖
-- [`libtorrent`](https://github.com/arvidn/libtorrent) —— **可选**，BitTorrent 引擎（磁力链接与种子文件），见 [`vcpkg.json`](vcpkg.json) 里的 `magnet` feature
+- [`libtorrent`](https://github.com/arvidn/libtorrent) —— **可选**，只给 `bsd_bt.dll` 用，见 [`vcpkg.json`](vcpkg.json) 里的 `magnet` feature
 
 ## 构建
 
@@ -80,14 +81,14 @@ cmake --build --preset=clang
 
 产物：
 
-- Windows：`build/msvc/src/cli/Release/bsd.exe`、`build/msvc/src/core/Release/bsd_core.dll`
-- Linux / macOS：`build/gcc/src/cli/bsd`、`build/gcc/src/core/libbsd_core.so`
+- Windows：`build/msvc/src/cli/Release/bsd.exe`、`build/msvc/src/core/Release/bsd_core.dll`，启用 BitTorrent 时还有 `build/msvc/src/bt/Release/bsd_bt.dll`
+- Linux / macOS：`build/gcc/src/cli/bsd`、`build/gcc/src/core/libbsd_core.so`，启用 BitTorrent 时还有 `build/gcc/src/bt/libbsd_bt.so`
 
-构建后 CMake 会把 `bsd_core.dll` 以及它依赖的 vcpkg 运行时 DLL（libcurl、OpenSSL、fmt、zlib，启用磁力链接时还有 libtorrent）复制到 `bsd.exe` 旁边，所以 `bsd.exe` 可以直接双击 / 命令行运行。
+构建后 CMake 会把两个引擎 DLL 以及它们依赖的 vcpkg 运行时 DLL（libcurl、OpenSSL、fmt、zlib，启用 BitTorrent 时还有 libtorrent 及其依赖）复制到 `bsd.exe` 旁边，所以 `bsd.exe` 可以直接双击 / 命令行运行。
 
-### 3. 启用磁力链接（可选）
+### 3. 启用 BitTorrent 引擎（可选）
 
-磁力链接引擎依赖 libtorrent，放在 [`vcpkg.json`](vcpkg.json) 的 `magnet` feature 里，默认不安装。要启用：
+`bsd_bt` 依赖 libtorrent，放在 [`vcpkg.json`](vcpkg.json) 的 `magnet` feature 里，默认不安装。要启用：
 
 ```bash
 cmake --preset=msvc -DVCPKG_MANIFEST_FEATURES=magnet
@@ -96,21 +97,33 @@ cmake --build --preset=msvc
 
 Linux / macOS 同理，把 preset 换成 `gcc` / `clang`。已经配置过的 build 目录重新执行第一条即可，vcpkg 会补装 libtorrent。
 
-CMake 里对应的开关是 `BSD_ENABLE_MAGNET`（默认 `ON`）：即使装了 libtorrent，也可以用 `-DBSD_ENABLE_MAGNET=OFF` 强制编一个不带 BT 引擎的 DLL。
+CMake 里对应的开关是 `BSD_ENABLE_BT`（默认 `ON`，只在找得到 libtorrent 时生效）：即使装了 libtorrent，也可以用 `-DBSD_ENABLE_BT=OFF` 跳过 `bsd_bt.dll`。
 
-没有 libtorrent 时项目照常编译运行，只是 `magnet:` 请求会返回 `BSD_ERROR_UNSUPPORTED`（CLI 退出码 `5`），调用方可以先用 `bsd_has_magnet_support()` 查询。
-
-### 4. 只构建 DLL 给 GUI 用
+只想让 CLI 不组合 BitTorrent 引擎、但仍然要 `bsd_bt.dll` 时，用 `-DBSD_CLI_WITH_BT=OFF`：
 
 ```bash
-cmake --build --preset=msvc --target bsd_core
+cmake --preset=msvc -DBSD_CLI_WITH_BT=OFF
 ```
 
-GUI 侧只需要：
+这样 `bsd_bt.dll` 照常编译，`bsd.exe` 只链接 `bsd_core.dll`，`-v` 的 `bsd_bt.dll` 行显示 `(not linked into this bsd.exe)`。
 
-1. 包含 `include/bsd/bsd_core.h`；
-2. 链接 `bsd_core.lib`（MSVC）或 `libbsd_core.so` / `libbsd_core.a`；
-3. 运行时把 `bsd_core.dll` 和 libcurl / OpenSSL / fmt 的 DLL 放在一起。
+没装 libtorrent 时 `bsd_core.dll` 与 CLI 照常构建，只是没有 `bsd_bt.dll`；此时 CLI 对磁力链接 / 种子文件直接报错并以退出码 `5` 结束（编译期没有 `BSD_HAVE_BT`）。
+
+### 4. 单独构建某个 DLL 给 GUI 用
+
+```bash
+# 只要 HTTP 引擎
+cmake --build --preset=msvc --target bsd_core
+
+# 只要 BitTorrent 引擎（需要先启用 magnet feature）
+cmake --build --preset=msvc --target bsd_bt
+```
+
+GUI 侧最小用法：
+
+1. HTTP：包含 `include/bsd/bsd_core.h`，链接 `bsd_core.lib`（MSVC）或 `libbsd_core.so` / `libbsd_core.a`，运行时带上 `bsd_core.dll`、libcurl、OpenSSL、fmt 的 DLL；
+2. BitTorrent：包含 `include/bsd/bsd_bt.h`，链接 `bsd_bt.lib`，运行时带上 `bsd_bt.dll`、libtorrent 及其 DLL；
+3. 两个都带时，调用方按 URL 选择入口（磁力链接 / `.torrent` 走 `bsd_bt_download`，其余走 `bsd_download`）。
 
 ## 使用
 
@@ -161,7 +174,7 @@ bsd https://example.com/a.zip https://example.com/b.zip -o a.zip b.zip
 bsd https://example.com/a https://example.com/b \
   --checksum sha256:aaa sha256:bbb
 
-# 磁力链接（需要带 libtorrent 的构建）
+# 磁力链接（需要带 bsd_bt.dll 的构建）
 bsd "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 
 # 磁力链接：指定保存目录、限制 BT 总速率、10 分钟拿不到元数据就放弃
@@ -187,7 +200,7 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 | `-t, --threads` | 每个文件的并发线程数（HTTP） | `16` |
 | `-c, --continue` | 断点续传（HTTP） | `false` |
 | `--limit-rate` | 所有线程合计限速，如 `1M` / `100K` / `2G`；BT 引擎用它设置会话总速率 | `1G`（约等于不限） |
-| `--retry` | 失败重试次数 | `3` |
+| `--retry` | 失败重试次数（仅 HTTP） | `3` |
 | `--timeout` | 请求超时（秒） | `90` |
 | `--proxy` | 代理 URL | 无 |
 | `-H, --header` | 自定义请求头，可重复 | 无 |
@@ -201,18 +214,19 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 | `-s, --silent` | 静默模式 | `false` |
 | `--log-file` | 日志文件路径 | 无 |
 | `-h, --help` | 显示帮助 | — |
-| `-v, --version` | 显示版本 | — |
+| `-v, --version` | 显示 `bsd_core.dll`、`bsd_bt.dll`、`bsd.exe` 三行，各带版本与 SHA-256 | — |
 
 ## 工作原理
 
 ### 协议调度
 
-`bsd_download()` 先看 `bsd_request.protocol`：
+调度在 CLI 里做（`src/cli/main.cpp` 的 `is_bt_source()`）：
 
-- `BSD_PROTOCOL_AUTO`（默认）—— `magnet:` 开头（大小写不敏感）走磁力链接；本地已存在、扩展名为 `.torrent` 的普通文件走种子文件；其余一律走 HTTP 引擎；
-- `BSD_PROTOCOL_HTTP` / `BSD_PROTOCOL_MAGNET` / `BSD_PROTOCOL_TORRENT` —— 强制指定引擎，用于 URL 本身有歧义时（例如没有 `.torrent` 扩展名的种子文件路径）。
+- URL 以 `magnet:` 开头（大小写不敏感）→ `bsd_bt_download()`，磁力链接；
+- URL 是本地已存在、扩展名为 `.torrent` 的普通文件 → `bsd_bt_download()`，种子文件；
+- 其余 → `bsd_download()`，HTTP/HTTPS。
 
-两个引擎在 `bsd_handle` 上注册的是同一个取消入口，所以 `bsd_handle_cancel()` 对两者语义一致；进度回调签名也完全一样，调用方不需要区分。
+两个引擎的进度回调签名一致，CLI 用同一个回调函数；取消语义也一致（`bsd_handle_cancel()` / `bsd_bt_handle_cancel()` 都可在别的线程调用）。`bsd_core` 本身不认识 `magnet:`，把磁力链接交给它只会得到一条 libcurl 的 URL 错误，这是有意的：每个引擎只管自己的协议。
 
 ### 分片下载
 
@@ -266,12 +280,12 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 
 ### BitTorrent（磁力链接 / 种子文件）
 
-只在带 libtorrent 的构建里可用（见 [启用磁力链接](#3-启用磁力链接可选)），否则 `bsd_download()` 直接返回 `BSD_ERROR_UNSUPPORTED`，不做任何网络尝试。
+`bsd_bt.dll` 只在启用 `magnet` feature 的构建里产出（见 [启用 BitTorrent 引擎](#3-启用-bittorrent-引擎可选)）；没有它时 CLI 直接报错并以退出码 `5` 结束，不做任何网络尝试。
 
 流程：
 
 1. 磁力链接用 `parse_magnet_uri()` 解析；`.torrent` 文件用 `load_torrent_file()` 读出 `add_torrent_params`（文件只读，不会被改写或移动）。两种来源得到同一种参数，`save_path` 取 `bt_save_path`，没设就用 `dir`；
-2. 每个下载任务新建一个 `lt::session`，DHT、连接数、监听端口、限速分别来自 `bsd_options` 的 `bt_*` 字段与 `limit_rate_bytes_per_second`；
+2. 每个下载任务新建一个 `lt::session`（在 `bsd_bt_download()` 的调用线程里），DHT、连接数、监听端口、限速分别来自 `bsd_bt_options`；
 3. `add_torrent()` 之后每 200ms `pop_alerts()` 并读 `torrent_.status()`，每 500ms 回调一次进度；
 4. 收到 `torrent_finished_alert` 后 `pause()` 停止做种，再等 500ms 让磁盘写完，最后回调一次 `finished=1`。
 
@@ -281,11 +295,13 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 - **`output` / `checksum` 被忽略**：一个种子可能是多文件，文件会按种子内部目录结构落在保存路径下，`-o` 没有意义；分片哈希由 BitTorrent 自己校验，不需要 `--checksum`。传了只会打一条警告。
 - **不做种**：载荷下完即停，已下载的文件留在磁盘上，不会占用上行带宽。
 - **续传靠文件本身**：同一磁力链接 / 种子再次下载时 libtorrent 会校验已有文件、跳过完整分片，等价于断点续传，不产生额外的 `.meta`。
-- **元数据可能永远等不到**：没有 peer 时磁力链接会一直挂着，用 `bt_metadata_timeout_seconds`（CLI `--bt-metadata-timeout`）设上限，超时返回不可重试错误。
+- **元数据可能永远等不到**：没有 peer 时磁力链接会一直挂着，用 `metadata_timeout_seconds`（CLI `--bt-metadata-timeout`）设上限，超时返回不可重试错误。
 
 ## 作为库使用（C API）
 
-最简示例（完整定义见 [`include/bsd/bsd_core.h`](include/bsd/bsd_core.h)）：
+### HTTP：`bsd_core.h`
+
+完整定义见 [`include/bsd/bsd_core.h`](include/bsd/bsd_core.h)：
 
 ```c
 #include <bsd/bsd_core.h>
@@ -334,40 +350,69 @@ int main(void) {
 要点：
 
 - `bsd_download` 是阻塞调用；GUI 请在单独的工作线程里调用它。
-- `bsd_handle_cancel` 线程安全，可从 UI 线程调用；下载会尽快停下并返回 `BSD_ERROR_CANCELLED`，对 HTTP 和 BitTorrent 都成立。
-- 返回码：`BSD_OK` / `BSD_ERROR`（不可重试）/ `BSD_ERROR_RETRYABLE`（可重试）/ `BSD_ERROR_CANCELLED` / `BSD_ERROR_INVALID_ARG` / `BSD_ERROR_UNSUPPORTED`（这个构建没有 BitTorrent 引擎，磁力链接和种子文件都返回它）；本线程的错误文本用 `bsd_last_error()` 取。
-- 一个 `bsd_handle` 持有一个 HTTP 线程池；在同一个 handle 上串行调用 `bsd_download` 可以复用线程池（BitTorrent 不走线程池，每次下载自建一个 libtorrent session）。
+- `bsd_handle_cancel` 线程安全，可从 UI 线程调用；下载会尽快停下并返回 `BSD_ERROR_CANCELLED`。
+- 返回码：`BSD_OK` / `BSD_ERROR`（不可重试）/ `BSD_ERROR_RETRYABLE`（可重试）/ `BSD_ERROR_CANCELLED` / `BSD_ERROR_INVALID_ARG`；本线程的错误文本用 `bsd_last_error()` 取。
+- 一个 `bsd_handle` 持有一个线程池；在同一个 handle 上串行调用 `bsd_download` 可以复用线程池。
 - 日志默认输出到控制台，可用 `bsd_set_log_file` / `bsd_set_log_callback` 接管；`bsd_set_log_silent(1)` 全部关闭。
 
-### BitTorrent（磁力链接 / 种子文件）
+### BitTorrent：`bsd_bt.h`
+
+完整定义见 [`include/bsd/bsd_bt.h`](include/bsd/bsd_bt.h)：
 
 ```c
-bsd_options opt = {0};
-opt.struct_size = sizeof(opt);
-opt.dir = "downloads";
-opt.bt_save_path = "downloads/torrents";  /* NULL 则用 dir */
-opt.bt_max_connections = 200;
-opt.bt_enable_dht = 1;
-opt.bt_metadata_timeout_seconds = 600;    /* 仅磁力链接，0 = 一直等 */
+#include <bsd/bsd_bt.h>
+#include <stdio.h>
+#include <stdint.h>
 
-bsd_request req = {0};
-req.struct_size = sizeof(req);
-req.url = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
-req.protocol = BSD_PROTOCOL_AUTO;         /* 或 BSD_PROTOCOL_MAGNET */
+static void on_progress(void* user, uint64_t done, uint64_t total,
+                        double speed, int finished) {
+  if (!finished && total == 0) {
+    printf("\rfetching metadata... %.1f MB/s", speed / 1048576.0);
+  } else {
+    printf("\r%llu/%llu", (unsigned long long)done, (unsigned long long)total);
+  }
+  if (finished) printf("\n");
+}
 
-/* 本地种子文件走同一个入口，只是 url 换成文件路径 */
-req.url = "downloads/ubuntu-24.04.torrent";
-req.protocol = BSD_PROTOCOL_TORRENT;      /* 或 BSD_PROTOCOL_AUTO */
+int main(void) {
+  if (bsd_bt_init() != 0) return 1;
 
-if (!bsd_has_magnet_support()) {
-  fprintf(stderr, "this build has no BitTorrent engine\n");
+  bsd_bt_options opt = {0};
+  opt.struct_size = sizeof(opt);
+  opt.dir = "downloads";
+  opt.save_path = "downloads/torrents";      /* NULL 则用 dir */
+  opt.max_connections = 200;
+  opt.enable_dht = 1;
+  opt.metadata_timeout_seconds = 600;        /* 仅磁力链接，0 = 一直等 */
+
+  bsd_bt_handle* handle = bsd_bt_handle_create(&opt);
+  if (!handle) {
+    fprintf(stderr, "handle: %s\n", bsd_bt_last_error());
+    bsd_bt_cleanup();
+    return 1;
+  }
+
+  bsd_bt_request req = {0};
+  req.struct_size = sizeof(req);
+  req.source = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+  req.source_kind = BSD_BT_SOURCE_MAGNET;    /* 本地种子用 TORRENT_FILE，AUTO 也能猜 */
+
+  int rc = bsd_bt_download(handle, &req, on_progress, NULL);
+  if (rc != BSD_BT_OK) fprintf(stderr, "torrent failed: %s\n", bsd_bt_last_error());
+
+  bsd_bt_handle_destroy(handle);
+  bsd_bt_cleanup();
+  return rc == BSD_BT_OK ? 0 : 1;
 }
 ```
 
+要点：
+
 - 进度回调里 `total == 0 && !finished` 表示磁力链接还在获取元数据，GUI 应显示“获取种子信息中”，不要除以 0；种子文件没有这个阶段。
-- BitTorrent 忽略 `req.output` 与 `req.checksum`；多文件种子的目录结构会原样建在保存路径下。
-- `BSD_PROTOCOL_AUTO` 只在 `.torrent` 文件已存在且扩展名匹配时才认作种子文件；路径没有扩展名时用 `BSD_PROTOCOL_TORRENT` 显式指定。
-- 新增字段全部追加在 `bsd_options` / `bsd_request` 末尾，旧调用方按旧的 `sizeof` 传 `struct_size` 依然可用（未覆盖到的字段走默认值）；`bsd_options` 至少要覆盖到 `bt_listen_port` 之前，`bsd_request` 至少要覆盖到 `protocol` 之前。
+- `output` / `checksum` 不属于这个 API：多文件种子的目录结构会原样建在保存路径下，分片哈希由 BitTorrent 自身校验。
+- `BSD_BT_SOURCE_AUTO` 把 `magnet:` 前缀当磁力链接，其余当本地种子文件路径；来源有歧义时显式指定 `BSD_BT_SOURCE_MAGNET` / `BSD_BT_SOURCE_TORRENT_FILE`。
+- 返回码：`BSD_BT_OK` / `BSD_BT_ERROR`（不可重试）/ `BSD_BT_ERROR_CANCELLED` / `BSD_BT_ERROR_INVALID_ARG`；错误文本用 `bsd_bt_last_error()` 取。
+- 两个 DLL 的结构体都只在末尾追加字段，旧调用方按旧的 `sizeof` 传 `struct_size` 依然可用（未覆盖到的字段走默认值）。
 
 ## 项目结构
 
@@ -377,28 +422,33 @@ bsd-downloader/
 ├── CMakePresets.json
 ├── CMakeUserPresets.json
 ├── include/
-│   ├── bsd/bsd_core.h   # 公开 C API（GUI 只需要这个）
-│   ├── bt_engine.hpp    # BitTorrent 引擎（可选，基于 libtorrent）
+│   ├── bsd/bsd_core.h   # 公开 C API：HTTP 引擎（GUI 只需要这个）
+│   ├── bsd/bsd_bt.h     # 公开 C API：BitTorrent 引擎
 │   ├── core.hpp
 │   ├── curl.hpp         # libcurl 封装
 │   ├── download.hpp     # Downloader 类
 │   ├── file_name.hpp    # 文件名解析
 │   ├── hash.hpp         # 哈希计算
 │   ├── json.hpp         # 轻量 JSON
-│   ├── log.hpp          # 日志
+│   ├── log.hpp          # 日志（两个 DLL 共用实现）
 │   ├── meta.hpp         # Meta 结构 + 序列化
 │   ├── option.hpp       # Options 结构（CLI 解析实现在 src/cli）
 │   ├── rate_limiter.hpp # 全局限速
 │   ├── thread_pool.hpp  # 线程池
-│   └── utils.hpp        # 工具函数
+│   ├── utils.hpp        # 工具函数
+│   └── version.hpp      # 版本号（两个 DLL 共用）
 └── src/
+    ├── bt/
+    │   ├── bt_engine.hpp  # BitTorrent 引擎内部接口
+    │   ├── bt_engine.cpp  # libtorrent 会话 / 轮询 / 进度
+    │   ├── bt_api.cpp     # bsd_bt.h 的 extern "C" 实现
+    │   └── CMakeLists.txt
     ├── cli/
-    │   ├── main.cpp     # 命令行客户端（只调 C API）
+    │   ├── main.cpp     # 命令行客户端：两个引擎的调度在这里
     │   ├── option.cpp   # CLI11 参数解析
     │   └── CMakeLists.txt
     ├── core/
-    │   ├── bt_engine.cpp # BitTorrent 引擎实现 / 无 libtorrent 时的桩
-    │   ├── c_api.cpp    # extern "C" API 实现 + 双引擎调度
+    │   ├── c_api.cpp    # bsd_core.h 的 extern "C" 实现
     │   ├── chunk.cpp
     │   ├── curl.cpp
     │   ├── download.cpp
@@ -418,36 +468,35 @@ bsd-downloader/
 ## 架构
 
 ```
-bsd (CLI, CLI11)                     GUI / 其它调用方
-      │                                     │
-      └──────────────┬──────────────────────┘
-                     ▼
-            bsd_core.dll（extern "C" C API）
-                     │
-               bsd_download()
-                协议调度（AUTO / HTTP / MAGNET）
-                     │
-        ┌────────────┴─────────────┐
-        ▼                          ▼
-   Downloader                  BtDownload
-   HTTP / HTTPS                magnet:（可选）
-   libcurl + ThreadPool        libtorrent session
-     ├─ recover()  续传校验      ├─ parse_magnet_uri()
-     ├─ prepare()  HEAD + 分片   ├─ 每 200ms pop_alerts()
-     ├─ dispatch() worker 并发   ├─ 每 500ms 读 status() 报进度
-     │   ├─ RateLimiter           └─ finished → pause() 停止做种
-     │   └─ 每 4MB flush
-     └─ finalize() rename + 哈希
+bsd (CLI, CLI11)                         GUI / 其它调用方
+   │                                          │
+   │ is_bt_source(url)?                       │ 自己判断协议
+   ├───────────────┬──────────────────────────┘
+   ▼               ▼
+bsd_core.dll    bsd_bt.dll               （两个 DLL 互不依赖）
+bsd_core.h      bsd_bt.h
+   │               │
+   ▼               ▼
+Downloader      TorrentDownload
+HTTP / HTTPS    magnet: / .torrent
+libcurl +       libtorrent session
+ThreadPool        ├─ parse_magnet_uri()
+  ├─ recover()    │  / load_torrent_file()
+  ├─ prepare()    ├─ 每 200ms pop_alerts()
+  ├─ dispatch()   ├─ 每 500ms 读 status() 报进度
+  │   ├─ RateLimiter
+  │   └─ 每 4MB flush
+  └─ finalize()   └─ finished → pause() 停止做种
 ```
 
 **线程模型**：
 
 - 每个 `bsd_handle` 一个 `ThreadPool`（`-t` 控制大小）
-- 一个进度线程（核心内部，每 500ms 调用一次进度回调）
+- 一个进度线程（`bsd_core` 内部，每 500ms 调用一次进度回调）
 - 每个分片一个 worker 任务
 - `downloaded_bytes` 用 `std::atomic<uint64_t>`
 - `meta_` 用 `std::mutex` 保护
-- 磁力链接不走线程池：`bsd_download` 所在的调用线程自己轮询 libtorrent（session 内部另有自己的网络线程）
+- `bsd_bt` 不用线程池：`bsd_bt_download()` 所在的调用线程自己轮询 libtorrent（session 内部另有自己的网络线程）
 
 ## 已知限制
 
@@ -458,7 +507,8 @@ bsd (CLI, CLI11)                     GUI / 其它调用方
 - **续传沿用旧的分片计划**：只有新建任务才会按当前线程数重新规划分片
 - **`ETag` / `Last-Modified` 都缺失时无法续传**：会从头下载
 - **不支持 Cookie 文件**：只能用 `-H "Cookie: ..."` 手动传
-- **BitTorrent 能力取决于构建**：没装 libtorrent 时返回 `BSD_ERROR_UNSUPPORTED`，不是网络错误
+- **`bsd_bt.dll` 依赖构建选项**：只有启用 `magnet` feature 才产出；缺失时 CLI 对磁力链接 / 种子文件直接报错并返回退出码 `5`
+- **两个引擎不互相回退**：`bsd_core` 收到磁力链接只会报 URL 错误，协议判断在调用方
 - **种子文件只读**：`.torrent` 会被读取解析，但不会被改写、移动或删除；不支持边下种子边保存 `.torrent`
 - **不做种**：载荷完成即 `pause()`，不会继续上传
 - **不能挑种子内的文件**：整包下载，没有文件选择 / 优先级接口

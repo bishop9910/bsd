@@ -1,7 +1,9 @@
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -9,6 +11,7 @@
 #include <vector>
 
 #include "bsd/bsd_core.h"
+#include "bsd/bsd_bt.h"
 #include "option.hpp"
 
 namespace {
@@ -43,6 +46,43 @@ namespace {
     bsd_log_message(level, message.c_str());
   }
 
+  // --- engine dispatch ------------------------------------------------------
+  // The CLI owns the "which engine" decision: bsd_core only does HTTP/HTTPS,
+  // bsd_bt only does BitTorrent. A magnet link or an existing local .torrent
+  // file belongs to the BitTorrent engine, everything else to the HTTP one.
+
+  bool starts_with_magnet(const std::string& url) {
+    static constexpr const char* kScheme = "magnet:";
+    constexpr std::size_t scheme_len = 7;
+    if (url.size() < scheme_len) return false;
+    for (std::size_t i = 0; i < scheme_len; ++i) {
+      if (std::tolower(static_cast<unsigned char>(url[i])) != kScheme[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool is_torrent_path(const std::string& url) {
+    if (url.empty() || starts_with_magnet(url)) return false;
+    if (url.find("://") != std::string::npos) return false;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path path = fs::u8path(url);
+    if (!fs::is_regular_file(path, ec) || ec) return false;
+
+    std::string ext = path.extension().string();
+    for (char& c : ext) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return ext == ".torrent";
+  }
+
+  bool is_bt_source(const std::string& url) {
+    return starts_with_magnet(url) || is_torrent_path(url);
+  }
+
   void dump_options(const BSD_CORE::Options& o) {
     log_line(BSD_LOG_DEBUG, "===== Options =====");
     log_line(BSD_LOG_DEBUG, "urls            = [" + join(o.urls) + "]");
@@ -74,7 +114,8 @@ namespace {
 
 } // namespace
 
-// extern "C" so the pointer type matches bsd_progress_fn exactly.
+// extern "C" so the pointer type matches bsd_progress_fn / bsd_bt_progress_fn
+// exactly (both callbacks share the same signature).
 extern "C" void cli_progress_cb(void* user, uint64_t downloaded, uint64_t total,
                                 double bytes_per_second, int finished) {
   auto* state = static_cast<ProgressState*>(user);
@@ -140,6 +181,15 @@ int main(int argc, char** argv) {
   }
   bsd_set_log_level(BSD_LOG_INFO);
 
+#ifdef BSD_HAVE_BT
+  bsd_bt_init();
+  bsd_bt_set_log_silent(opts.silent ? 1 : 0);
+  bsd_bt_set_log_level(BSD_BT_LOG_INFO);
+  if (!opts.log_file.empty()) {
+    bsd_bt_set_log_file(opts.log_file.c_str());
+  }
+#endif
+
   dump_options(opts);
 
   if (!opts.checksums.empty() && opts.checksums.size() != opts.urls.size()) {
@@ -171,17 +221,32 @@ int main(int argc, char** argv) {
   core_options.headers = header_ptrs.empty() ? nullptr : header_ptrs.data();
   core_options.header_count = header_ptrs.size();
 
-  core_options.bt_listen_port = opts.bt_listen_port;
-  core_options.bt_max_connections = opts.bt_max_connections;
-  core_options.bt_enable_dht = opts.bt_enable_dht ? 1 : 0;
-  core_options.bt_metadata_timeout_seconds = opts.bt_metadata_timeout;
-  core_options.bt_save_path = opts.bt_save_path.empty() ? nullptr : opts.bt_save_path.c_str();
-
   bsd_handle* handle = bsd_handle_create(&core_options);
   if (!handle) {
     log_line(BSD_LOG_ERROR, std::string("failed to create download handle: ") + bsd_last_error());
     return 1;
   }
+
+  bool bt_available = false;
+
+#ifdef BSD_HAVE_BT
+  bsd_bt_options bt_options{};
+  bt_options.struct_size = sizeof(bt_options);
+  bt_options.dir = opts.dir.c_str();
+  bt_options.listen_port = opts.bt_listen_port;
+  bt_options.max_connections = opts.bt_max_connections;
+  bt_options.enable_dht = opts.bt_enable_dht ? 1 : 0;
+  bt_options.metadata_timeout_seconds = opts.bt_metadata_timeout;
+  bt_options.save_path = opts.bt_save_path.empty() ? nullptr : opts.bt_save_path.c_str();
+  bt_options.limit_rate_bytes_per_second = opts.limit_rate_bytes;
+
+  bsd_bt_handle* bt_handle = bsd_bt_handle_create(&bt_options);
+  if (bt_handle) {
+    bt_available = true;
+  } else {
+    log_line(BSD_LOG_ERROR, std::string("failed to create BitTorrent handle: ") + bsd_bt_last_error());
+  }
+#endif
 
   std::size_t failed = 0;
   bool        unsupported = false;
@@ -192,59 +257,99 @@ int main(int argc, char** argv) {
     const std::string checksum = opts.checksums.empty() ? std::string() : opts.checksums[i];
     const std::string output = opts.outputs.empty() ? std::string() : opts.outputs[i];
 
-    bsd_request request{};
-    request.struct_size = sizeof(request);
-    request.url = url.c_str();
-    request.output = output.empty() ? nullptr : output.c_str();
-    request.checksum = checksum.empty() ? nullptr : checksum.c_str();
-
-    const int max_attempts = opts.retry;
     bool ok = false;
 
-    for (int attempt = 0; attempt < max_attempts + 1; ++attempt) {
-      ProgressState progress_state;
-      const int rc = bsd_download(handle, &request,
-                                  opts.silent ? nullptr : &cli_progress_cb,
-                                  &progress_state);
-
-      if (progress_state.started && !progress_state.finished) {
-        std::fputc('\n', stderr);
+    if (is_bt_source(url)) {
+      if (!output.empty()) {
+        log_line(BSD_LOG_WARN, "torrent: output is ignored, the torrent layout below the save path is kept");
+      }
+      if (!checksum.empty()) {
+        log_line(BSD_LOG_WARN, "torrent: checksum is ignored, BitTorrent verifies every piece itself");
       }
 
-      if (rc == BSD_OK) {
-        ok = true;
-        log_line(BSD_LOG_INFO, "download finished: " + url);
-        break;
-      }
-
-      const std::string error = bsd_last_error();
-
-      if (rc == BSD_ERROR_CANCELLED) {
-        log_line(BSD_LOG_WARN, "download cancelled: " + url);
-        break;
-      }
-
-      if (rc == BSD_ERROR_UNSUPPORTED) {
+#ifdef BSD_HAVE_BT
+      if (!bt_available) {
         unsupported = true;
-        log_line(BSD_LOG_ERROR, "this build has no BitTorrent engine: " + error);
+        log_line(BSD_LOG_ERROR, "this build has no BitTorrent engine (bsd_bt.dll): " + url);
+      } else {
+        bsd_bt_request bt_request{};
+        bt_request.struct_size = sizeof(bt_request);
+        bt_request.source = url.c_str();
+        bt_request.source_kind = starts_with_magnet(url)
+                               ? BSD_BT_SOURCE_MAGNET
+                               : BSD_BT_SOURCE_TORRENT_FILE;
+
+        ProgressState progress_state;
+        const int rc = bsd_bt_download(bt_handle, &bt_request,
+                                       opts.silent ? nullptr : &cli_progress_cb,
+                                       &progress_state);
+
+        if (progress_state.started && !progress_state.finished) {
+          std::fputc('\n', stderr);
+        }
+
+        if (rc == BSD_BT_OK) {
+          ok = true;
+          log_line(BSD_LOG_INFO, "download finished: " + url);
+        } else if (rc == BSD_BT_ERROR_CANCELLED) {
+          log_line(BSD_LOG_WARN, "download cancelled: " + url);
+        } else {
+          log_line(BSD_LOG_ERROR,
+                   "download failed (not retryable): " + url + " : " + bsd_bt_last_error());
+        }
+      }
+#else
+      unsupported = true;
+      log_line(BSD_LOG_ERROR, "this build has no BitTorrent engine (bsd_bt.dll): " + url);
+#endif
+    } else {
+      bsd_request request{};
+      request.struct_size = sizeof(request);
+      request.url = url.c_str();
+      request.output = output.empty() ? nullptr : output.c_str();
+      request.checksum = checksum.empty() ? nullptr : checksum.c_str();
+
+      const int max_attempts = opts.retry;
+
+      for (int attempt = 0; attempt < max_attempts + 1; ++attempt) {
+        ProgressState progress_state;
+        const int rc = bsd_download(handle, &request,
+                                    opts.silent ? nullptr : &cli_progress_cb,
+                                    &progress_state);
+
+        if (progress_state.started && !progress_state.finished) {
+          std::fputc('\n', stderr);
+        }
+
+        if (rc == BSD_OK) {
+          ok = true;
+          log_line(BSD_LOG_INFO, "download finished: " + url);
+          break;
+        }
+
+        const std::string error = bsd_last_error();
+
+        if (rc == BSD_ERROR_CANCELLED) {
+          log_line(BSD_LOG_WARN, "download cancelled: " + url);
+          break;
+        }
+
+        if (rc == BSD_ERROR_RETRYABLE) {
+          log_line(BSD_LOG_WARN,
+                   "attempt " + std::to_string(attempt + 1) + "/" +
+                   std::to_string(max_attempts + 1) + " failed: " + error);
+
+          if (attempt + 1 < max_attempts + 1) {
+            auto backoff_ms = (1 << attempt) * 1000 + (std::rand() % 500);
+            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+          }
+          continue;
+        }
+
+        log_line(BSD_LOG_ERROR,
+                 "download failed (not retryable): " + url + " : " + error);
         break;
       }
-
-      if (rc == BSD_ERROR_RETRYABLE) {
-        log_line(BSD_LOG_WARN,
-                 "attempt " + std::to_string(attempt + 1) + "/" +
-                 std::to_string(max_attempts + 1) + " failed: " + error);
-
-        if (attempt + 1 < max_attempts + 1) {
-          auto backoff_ms = (1 << attempt) * 1000 + (std::rand() % 500);
-          std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-        }
-        continue;
-      }
-
-      log_line(BSD_LOG_ERROR,
-               "download failed (not retryable): " + url + " : " + error);
-      break;
     }
 
     if (!ok) {
@@ -252,6 +357,13 @@ int main(int argc, char** argv) {
       log_line(BSD_LOG_ERROR, "download gave up: " + url);
     }
   }
+
+#ifdef BSD_HAVE_BT
+  if (bt_handle) {
+    bsd_bt_handle_destroy(bt_handle);
+    bsd_bt_cleanup();
+  }
+#endif
 
   bsd_handle_destroy(handle);
 

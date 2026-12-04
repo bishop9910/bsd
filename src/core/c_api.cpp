@@ -2,18 +2,13 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cstddef>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <utility>
-#include <vector>
 
 #include <curl/curl.h>
 
-#include "bt_engine.hpp"
 #include "core.hpp"
 #include "download.hpp"
 #include "log.hpp"
@@ -51,65 +46,20 @@ namespace {
     return given == 0 || given >= minimum;
   }
 
-  // Smallest accepted struct_size: a header that predates the BitTorrent
-  // fields still carries all HTTP fields, so the end of that prefix is the
+  // Smallest accepted struct_size: a header that predates the current fields
+  // still carries all of the current ones, so the end of the struct is the
   // floor. Anything below it is a caller bug.
-  constexpr std::size_t kOptionsMinSize = offsetof(bsd_options, bt_listen_port);
-  constexpr std::size_t kRequestMinSize = offsetof(bsd_request, protocol);
-
-  // Cancellation is engine agnostic: bsd_handle_cancel() only needs
-  // "something is running and it can be asked to stop".
-  struct CancelTarget {
-    virtual ~CancelTarget() = default;
-    virtual void cancel() = 0;
-  };
-
-  template <typename T>
-  struct CancelTargetOf final : CancelTarget {
-    explicit CancelTargetOf(T& target) : target(target) {}
-    void cancel() override { target.cancel(); }
-    T& target;
-  };
-
-  bool is_magnet_url(const std::string& url) {
-    static constexpr const char* kScheme = "magnet:";
-    constexpr std::size_t scheme_len = 7;
-    if (url.size() < scheme_len) return false;
-    for (std::size_t i = 0; i < scheme_len; ++i) {
-      if (std::tolower(static_cast<unsigned char>(url[i])) != kScheme[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // A local .torrent path: no scheme, an existing regular file, and the usual
-  // extension. The extension check keeps a mistyped URL on the HTTP engine.
-  bool is_torrent_file(const std::string& url) {
-    if (url.empty() || is_magnet_url(url)) return false;
-    if (url.find("://") != std::string::npos) return false;
-
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path path = fs::u8path(url);
-    if (!fs::is_regular_file(path, ec) || ec) return false;
-
-    std::string ext = path.extension().string();
-    for (char& c : ext) {
-      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return ext == ".torrent";
-  }
+  constexpr std::size_t kOptionsMinSize = sizeof(bsd_options);
+  constexpr std::size_t kRequestMinSize = sizeof(bsd_request);
 
 } // namespace
 
 struct bsd_handle {
   BSD_CORE::Options                     options;
-  BSD_CORE::BtOptions                   bt_options;
   std::unique_ptr<BSD_CORE::ThreadPool> pool;
 
   std::mutex                            current_mutex;
-  CancelTarget*                         current = nullptr;
+  BSD_CORE::Downloader*                 current = nullptr;
 
   bool                                  init_held = false;
 };
@@ -118,163 +68,13 @@ namespace {
 
   // Clears handle->current when bsd_download() leaves, on any path.
   struct CurrentGuard {
-    bsd_handle*   handle;
-    CancelTarget* target;
+    bsd_handle*            handle;
+    BSD_CORE::Downloader*  target;
     ~CurrentGuard() {
       std::lock_guard<std::mutex> lock(handle->current_mutex);
       if (handle->current == target) handle->current = nullptr;
     }
   };
-
-  int run_http(bsd_handle*        handle,
-               const bsd_request* request,
-               bsd_progress_fn    progress,
-               void*              progress_user) {
-    const std::string url(request->url);
-    const std::string output =
-      (request->output && *request->output) ? request->output : "DEFAULT";
-    const std::string checksum =
-      (request->checksum && *request->checksum) ? request->checksum : "NO_HASH_CHECK";
-
-    bool was_cancelled = false;
-
-    try {
-      BSD_CORE::Downloader downloader(*handle->pool, handle->options, url,
-                                      checksum, output);
-
-      if (progress) {
-        downloader.set_progress_callback(
-          [progress, progress_user](std::uint64_t downloaded,
-                                    std::uint64_t total,
-                                    double bytes_per_second,
-                                    bool finished) {
-            try {
-              progress(progress_user, downloaded, total, bytes_per_second,
-                       finished ? 1 : 0);
-            } catch (...) {
-              // never let client code unwind through the C boundary
-            }
-          });
-      }
-
-      CancelTargetOf<BSD_CORE::Downloader> target{downloader};
-      {
-        std::lock_guard<std::mutex> lock(handle->current_mutex);
-        handle->current = &target;
-      }
-      CurrentGuard guard{handle, &target};
-
-      try {
-        downloader.run();
-      } catch (...) {
-        was_cancelled = downloader.cancelled() && !downloader.aborted();
-        throw;
-      }
-
-      return BSD_OK;
-
-    } catch (const BSD_CORE::RetryableError& e) {
-      if (was_cancelled) {
-        set_error("cancelled");
-        return BSD_ERROR_CANCELLED;
-      }
-      set_error(e.what());
-      return BSD_ERROR_RETRYABLE;
-    } catch (const BSD_CORE::DownloadError& e) {
-      if (was_cancelled) {
-        set_error("cancelled");
-        return BSD_ERROR_CANCELLED;
-      }
-      set_error(e.what());
-      return BSD_ERROR;
-    } catch (const std::exception& e) {
-      if (was_cancelled) {
-        set_error("cancelled");
-        return BSD_ERROR_CANCELLED;
-      }
-      set_error(e.what());
-      return BSD_ERROR;
-    } catch (...) {
-      set_error("unknown error");
-      return BSD_ERROR;
-    }
-  }
-
-  int run_bt(bsd_handle*        handle,
-             const bsd_request* request,
-             bsd_progress_fn    progress,
-             void*              progress_user,
-             BSD_CORE::BtSourceKind kind) {
-    if (bsd_has_magnet_support() == 0) {
-      set_error("bsd_download: this build has no BitTorrent support "
-                "(install libtorrent, then configure with "
-                "-DVCPKG_MANIFEST_FEATURES=magnet)");
-      return BSD_ERROR_UNSUPPORTED;
-    }
-
-    if (request->output && *request->output) {
-      BSD_CORE::Log::warn()
-        << "torrent: `output` is ignored, the torrent layout below the "
-           "save path is kept";
-    }
-    if (request->checksum && *request->checksum) {
-      BSD_CORE::Log::warn()
-        << "torrent: `checksum` is ignored, BitTorrent verifies every "
-           "piece itself";
-    }
-
-    bool was_cancelled = false;
-
-    try {
-      BSD_CORE::BtDownload download(
-        handle->bt_options, kind, request->url,
-        progress
-          ? BSD_CORE::BtDownload::ProgressCallback(
-              [progress, progress_user](std::uint64_t downloaded,
-                                        std::uint64_t total,
-                                        double bytes_per_second,
-                                        bool finished) {
-                try {
-                  progress(progress_user, downloaded, total, bytes_per_second,
-                           finished ? 1 : 0);
-                } catch (...) {
-                  // never let client code unwind through the C boundary
-                }
-              })
-          : BSD_CORE::BtDownload::ProgressCallback());
-
-      CancelTargetOf<BSD_CORE::BtDownload> target{download};
-      {
-        std::lock_guard<std::mutex> lock(handle->current_mutex);
-        handle->current = &target;
-      }
-      CurrentGuard guard{handle, &target};
-
-      try {
-        download.run();
-      } catch (...) {
-        was_cancelled = download.cancelled();
-        throw;
-      }
-
-      return BSD_OK;
-
-    } catch (const std::exception& e) {
-      if (was_cancelled) {
-        set_error("cancelled");
-        return BSD_ERROR_CANCELLED;
-      }
-      set_error(e.what());
-      return BSD_ERROR;
-    } catch (...) {
-      if (was_cancelled) {
-        set_error("cancelled");
-        return BSD_ERROR_CANCELLED;
-      }
-      set_error("unknown torrent error");
-      return BSD_ERROR;
-    }
-  }
 
 } // namespace
 
@@ -284,14 +84,6 @@ const char* bsd_version(void) {
   static const std::string value = BSD_CORE::versionToString(
     BSD_CORE::version, BSD_CORE::build_version, BSD_CORE::is_beta);
   return value.c_str();
-}
-
-int bsd_has_magnet_support(void) {
-#if BSD_HAVE_LIBTORRENT
-  return 1;
-#else
-  return 0;
-#endif
 }
 
 int bsd_init(void) {
@@ -359,7 +151,6 @@ bsd_handle* bsd_handle_create(const bsd_options* options) {
   }
   if (BSD_COVERS(size, bsd_options, limit_rate_bytes_per_second)) {
     handle->options.limit_rate_bytes = options->limit_rate_bytes_per_second;
-    handle->bt_options.limit_rate_bytes = options->limit_rate_bytes_per_second;
   }
 
   if (BSD_COVERS(size, bsd_options, proxy) && options->proxy) {
@@ -378,30 +169,6 @@ bsd_handle* bsd_handle_create(const bsd_options* options) {
         handle->options.headers.emplace_back(options->headers[i]);
       }
     }
-  }
-
-  // --- BitTorrent -------------------------------------------------------
-  handle->bt_options.save_path = handle->options.dir;
-
-  if (BSD_COVERS(size, bsd_options, bt_listen_port) &&
-      options->bt_listen_port > 0) {
-    handle->bt_options.listen_port = std::clamp(options->bt_listen_port, 1, 65535);
-  }
-  if (BSD_COVERS(size, bsd_options, bt_max_connections) &&
-      options->bt_max_connections > 0) {
-    handle->bt_options.max_connections =
-      std::clamp(options->bt_max_connections, 8, 2000);
-  }
-  if (BSD_COVERS(size, bsd_options, bt_enable_dht)) {
-    handle->bt_options.enable_dht = options->bt_enable_dht != 0;
-  }
-  if (BSD_COVERS(size, bsd_options, bt_metadata_timeout_seconds)) {
-    const int timeout = options->bt_metadata_timeout_seconds;
-    handle->bt_options.metadata_timeout_seconds = timeout > 0 ? timeout : 0;
-  }
-  if (BSD_COVERS(size, bsd_options, bt_save_path) && options->bt_save_path &&
-      *options->bt_save_path) {
-    handle->bt_options.save_path = options->bt_save_path;
   }
 
   try {
@@ -451,44 +218,73 @@ int bsd_download(bsd_handle*        handle,
     return BSD_ERROR_INVALID_ARG;
   }
 
-  int protocol = BSD_PROTOCOL_AUTO;
-  if (BSD_COVERS(request->struct_size, bsd_request, protocol)) {
-    protocol = request->protocol;
-  }
-  if (protocol != BSD_PROTOCOL_AUTO && protocol != BSD_PROTOCOL_HTTP &&
-      protocol != BSD_PROTOCOL_MAGNET && protocol != BSD_PROTOCOL_TORRENT) {
-    set_error("bsd_download: unknown request.protocol");
-    return BSD_ERROR_INVALID_ARG;
-  }
-
   const std::string url(request->url);
-  if (protocol == BSD_PROTOCOL_MAGNET) {
-    return run_bt(handle, request, progress, progress_user,
-                  BSD_CORE::BtSourceKind::Magnet);
-  }
-  if (protocol == BSD_PROTOCOL_TORRENT) {
-    return run_bt(handle, request, progress, progress_user,
-                  BSD_CORE::BtSourceKind::TorrentFile);
-  }
-  if (protocol == BSD_PROTOCOL_AUTO) {
-    if (is_magnet_url(url)) {
-      return run_bt(handle, request, progress, progress_user,
-                    BSD_CORE::BtSourceKind::Magnet);
-    }
-    if (is_torrent_file(url)) {
-      return run_bt(handle, request, progress, progress_user,
-                    BSD_CORE::BtSourceKind::TorrentFile);
-    }
-    return run_http(handle, request, progress, progress_user);
-  }
+  const std::string output =
+    (request->output && *request->output) ? request->output : "DEFAULT";
+  const std::string checksum =
+    (request->checksum && *request->checksum) ? request->checksum : "NO_HASH_CHECK";
 
-  if (is_magnet_url(url)) {
-    BSD_CORE::Log::warn()
-      << "bsd_download: request.protocol forces HTTP but the url is a magnet "
-         "link, the HTTP engine will most likely fail";
-  }
+  bool was_cancelled = false;
 
-  return run_http(handle, request, progress, progress_user);
+  try {
+    BSD_CORE::Downloader downloader(*handle->pool, handle->options, url,
+                                    checksum, output);
+
+    if (progress) {
+      downloader.set_progress_callback(
+        [progress, progress_user](std::uint64_t downloaded,
+                                  std::uint64_t total,
+                                  double bytes_per_second,
+                                  bool finished) {
+          try {
+            progress(progress_user, downloaded, total, bytes_per_second,
+                     finished ? 1 : 0);
+          } catch (...) {
+            // never let client code unwind through the C boundary
+          }
+        });
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(handle->current_mutex);
+      handle->current = &downloader;
+    }
+    CurrentGuard guard{handle, &downloader};
+
+    try {
+      downloader.run();
+    } catch (...) {
+      was_cancelled = downloader.cancelled() && !downloader.aborted();
+      throw;
+    }
+
+    return BSD_OK;
+
+  } catch (const BSD_CORE::RetryableError& e) {
+    if (was_cancelled) {
+      set_error("cancelled");
+      return BSD_ERROR_CANCELLED;
+    }
+    set_error(e.what());
+    return BSD_ERROR_RETRYABLE;
+  } catch (const BSD_CORE::DownloadError& e) {
+    if (was_cancelled) {
+      set_error("cancelled");
+      return BSD_ERROR_CANCELLED;
+    }
+    set_error(e.what());
+    return BSD_ERROR;
+  } catch (const std::exception& e) {
+    if (was_cancelled) {
+      set_error("cancelled");
+      return BSD_ERROR_CANCELLED;
+    }
+    set_error(e.what());
+    return BSD_ERROR;
+  } catch (...) {
+    set_error("unknown error");
+    return BSD_ERROR;
+  }
 }
 
 const char* bsd_last_error(void) {

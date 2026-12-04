@@ -6,44 +6,42 @@
 #include <memory>
 #include <string>
 
-namespace BSD_CORE {
+namespace BSD_BT {
 
-  // BitTorrent part of bsd_options, copied out by the C API layer so the
+  // BitTorrent part of bsd_bt_options, copied out by the C API layer so the
   // engine never has to look at the public (versioned) structs.
-  struct BtOptions {
-    int         listen_port = 0;              // 0 = let the OS pick one
-    int         max_connections = 200;
-    bool        enable_dht = true;
-    int         metadata_timeout_seconds = 0; // 0 = wait forever
-    std::uint64_t limit_rate_bytes = 0;       // 0 = unlimited
-    std::string save_path;                    // where the torrent is written
+  struct Options {
+    int           listen_port = 0;              // 0 = let the OS pick one
+    int           max_connections = 200;
+    bool          enable_dht = true;
+    int           metadata_timeout_seconds = 0; // 0 = wait forever
+    std::uint64_t limit_rate_bytes = 0;         // 0 = unlimited
+    std::string   save_path = ".";              // where the torrent is written
   };
 
   // Where the torrent comes from: a magnet link or a local .torrent file.
   // A .torrent file carries the metadata up front, so it skips the
   // "fetching metadata" stage.
-  enum class BtSourceKind {
+  enum class SourceKind {
     Magnet,
     TorrentFile,
   };
 
   // One BitTorrent download. Blocking, one torrent per instance; the
   // libtorrent session lives inside and is torn down when run() returns.
-  // Unlike Downloader this never touches the handle thread pool: BitTorrent
-  // has its own peer/disk threads.
-  class BtDownload {
+  class TorrentDownload {
     public:
       using ProgressCallback = std::function<void(std::uint64_t downloaded,
                                                   std::uint64_t total,
                                                   double bytes_per_second,
                                                   bool finished)>;
 
-      BtDownload(const BtOptions& options, BtSourceKind kind, std::string source,
-                 ProgressCallback progress);
-      ~BtDownload();
+      TorrentDownload(const Options& options, SourceKind kind, std::string source,
+                      ProgressCallback progress);
+      ~TorrentDownload();
 
-      BtDownload(const BtDownload&) = delete;
-      BtDownload& operator=(const BtDownload&) = delete;
+      TorrentDownload(const TorrentDownload&) = delete;
+      TorrentDownload& operator=(const TorrentDownload&) = delete;
 
       // Blocks until the payload is on disk. Throws std::runtime_error on
       // failure; if cancel() was called the message is "cancelled".
@@ -61,4 +59,4 @@ namespace BSD_CORE {
       std::atomic<bool>     cancel_{false};
   };
 
-} // namespace BSD_CORE
+} // namespace BSD_BT

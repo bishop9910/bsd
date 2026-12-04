@@ -8,28 +8,26 @@
 #include <utility>
 #include <vector>
 
+#include <libtorrent/alert_types.hpp>
+#include <libtorrent/error_code.hpp>
+#include <libtorrent/load_torrent.hpp>
+#include <libtorrent/magnet_uri.hpp>
+#include <libtorrent/session.hpp>
+#include <libtorrent/settings_pack.hpp>
+#include <libtorrent/torrent_handle.hpp>
+#include <libtorrent/torrent_status.hpp>
+#include <libtorrent/version.hpp>
+
 #include "log.hpp"
 
-#if BSD_HAVE_LIBTORRENT
-#  include <libtorrent/alert_types.hpp>
-#  include <libtorrent/error_code.hpp>
-#  include <libtorrent/load_torrent.hpp>
-#  include <libtorrent/magnet_uri.hpp>
-#  include <libtorrent/session.hpp>
-#  include <libtorrent/settings_pack.hpp>
-#  include <libtorrent/torrent_handle.hpp>
-#  include <libtorrent/torrent_status.hpp>
-#  include <libtorrent/version.hpp>
-#endif
-
-namespace BSD_CORE {
+namespace BSD_BT {
 
   namespace {
 
     constexpr auto kPollInterval     = std::chrono::milliseconds(200);
     constexpr auto kProgressInterval = std::chrono::milliseconds(500);
 
-    void report(const BtDownload::ProgressCallback& progress,
+    void report(const TorrentDownload::ProgressCallback& progress,
                 std::uint64_t done, std::uint64_t total, double rate,
                 bool finished) {
       if (!progress) return;
@@ -40,26 +38,14 @@ namespace BSD_CORE {
       }
     }
 
-    std::string not_available_message() {
-      return "BitTorrent support is not compiled into this build "
-             "(install libtorrent and configure with "
-             "-DVCPKG_MANIFEST_FEATURES=magnet)";
-    }
-
-  } // namespace
-
-#if BSD_HAVE_LIBTORRENT
-
-  namespace {
-
     std::uint64_t to_bytes(std::int64_t value) {
       return value > 0 ? static_cast<std::uint64_t>(value) : 0;
     }
 
   } // namespace
 
-  struct BtDownload::Impl {
-    Impl(const BtOptions& options, BtSourceKind kind, const std::string& source)
+  struct TorrentDownload::Impl {
+    Impl(const Options& options, SourceKind kind, const std::string& source)
       : timeout_seconds_(options.metadata_timeout_seconds) {
 
       lt::settings_pack sp;
@@ -94,13 +80,13 @@ namespace BSD_CORE {
 
       lt::error_code ec;
       lt::add_torrent_params params;
-      if (kind == BtSourceKind::TorrentFile) {
+      if (kind == SourceKind::TorrentFile) {
         params = lt::load_torrent_file(source, ec, lt::load_torrent_limits{});
         if (ec) {
           throw std::runtime_error("cannot read torrent file `" + source +
                                    "`: " + ec.message());
         }
-        Log::info() << "load torrent file: " << source;
+        BSD_CORE::Log::info() << "load torrent file: " << source;
       } else {
         params = lt::parse_magnet_uri(source, ec);
         if (ec) {
@@ -111,15 +97,16 @@ namespace BSD_CORE {
       params.save_path =
         options.save_path.empty() ? std::string(".") : options.save_path;
 
-      Log::info() << "add torrent to session, save path: " << params.save_path;
+      BSD_CORE::Log::info() << "add torrent to session, save path: "
+                            << params.save_path;
       torrent_ = session_.add_torrent(std::move(params));
       if (!torrent_.is_valid()) {
-        throw std::runtime_error("libtorrent rejected the magnet link");
+        throw std::runtime_error("libtorrent rejected the torrent");
       }
     }
 
     void run(std::atomic<bool>& cancel,
-             const BtDownload::ProgressCallback& progress) {
+             const TorrentDownload::ProgressCallback& progress) {
       using clock = std::chrono::steady_clock;
 
       const auto started     = clock::now();
@@ -168,7 +155,7 @@ namespace BSD_CORE {
       const lt::torrent_status status = torrent_.status();
       const std::uint64_t total =
         status.has_metadata ? to_bytes(status.total_wanted) : 0;
-      Log::info() << "torrent finished, " << total << " bytes written";
+      BSD_CORE::Log::info() << "torrent finished, " << total << " bytes written";
       report(progress, total, total, 0.0, true);
 
       // Let libtorrent flush pending disk writes before the session dies.
@@ -185,7 +172,8 @@ namespace BSD_CORE {
         } else if (lt::alert_cast<lt::metadata_received_alert>(alert)) {
           if (!metadata_logged) {
             metadata_logged = true;
-            Log::info() << "torrent metadata received, starting the download";
+            BSD_CORE::Log::info()
+              << "torrent metadata received, starting the download";
           }
         } else if (auto* error =
                      lt::alert_cast<lt::torrent_error_alert>(alert)) {
@@ -199,26 +187,15 @@ namespace BSD_CORE {
     int              timeout_seconds_ = 0;
   };
 
-#else
-
-  struct BtDownload::Impl {
-    Impl(const BtOptions&, BtSourceKind, const std::string&) {}
-    void run(std::atomic<bool>&, const BtDownload::ProgressCallback&) {
-      throw std::runtime_error(not_available_message());
-    }
-  };
-
-#endif
-
-  BtDownload::BtDownload(const BtOptions& options, BtSourceKind kind,
-                         std::string source, ProgressCallback progress)
+  TorrentDownload::TorrentDownload(const Options& options, SourceKind kind,
+                                   std::string source, ProgressCallback progress)
     : impl_(std::make_unique<Impl>(options, kind, source)),
       progress_(std::move(progress)) {}
 
-  BtDownload::~BtDownload() = default;
+  TorrentDownload::~TorrentDownload() = default;
 
-  void BtDownload::run() {
+  void TorrentDownload::run() {
     impl_->run(cancel_, progress_);
   }
 
-} // namespace BSD_CORE
+} // namespace BSD_BT

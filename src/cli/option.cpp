@@ -5,9 +5,49 @@
 
 #include <CLI/CLI.hpp>
 #include "bsd/bsd_core.h"
+#ifdef BSD_HAVE_BT
+#  include "bsd/bsd_bt.h"
+#endif
+#include "module_hash.hpp"
 #include "option.hpp"
+#include "version.hpp"
 
 namespace {
+
+  // `-v` names every file of the composition point and shows the version plus
+  // the SHA-256 of the file actually loaded, so a stale DLL next to bsd.exe
+  // cannot pass as the build that was printed.
+  std::string cli_version() {
+    std::string v = std::to_string(BSD_CORE::version_major) + "." +
+                    std::to_string(BSD_CORE::version_minor) + "." +
+                    std::to_string(BSD_CORE::version_patch) + "+" +
+                    std::to_string(BSD_CORE::build_version);
+    if (BSD_CORE::is_beta) v += "(beta)";
+    v += "-[SHA256:" +
+         BSD_CORE::module_sha256_or_unavailable(
+             reinterpret_cast<const void*>(&cli_version)) +
+         "]";
+    return v;
+  }
+
+  std::string padded_name(const char* name, std::size_t width) {
+    std::string text(name);
+    text.append(width > text.size() ? width - text.size() + 2 : 2, ' ');
+    return text;
+  }
+
+  std::string version_text() {
+    constexpr std::size_t kNameWidth = 12;   // "bsd_core.dll"
+    std::string text = padded_name("bsd_core.dll", kNameWidth) + bsd_version();
+    text += "\n" + padded_name("bsd_bt.dll", kNameWidth);
+  #ifdef BSD_HAVE_BT
+    text += bsd_bt_version();
+  #else
+    text += "(not linked into this bsd.exe)";
+  #endif
+    text += "\n" + padded_name("bsd.exe", kNameWidth) + cli_version();
+    return text;
+  }
 
   // Small, dependency free copy of the size parser: the CLI no longer links
   // the C++ internals of the core, only the exported C API.
@@ -37,7 +77,7 @@ namespace BSD_CORE {
   std::optional<Options> parse_options(int argc, char** argv) {
    CLI::App app{"BSD bishop9910 downloader - a multi-thread downloader"};
 
-   app.set_version_flag("-v,--version", bsd_version());
+   app.set_version_flag("-v,--version", version_text());
 
    Options opts;
 

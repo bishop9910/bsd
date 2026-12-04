@@ -5,6 +5,9 @@ out/
 cmake-build-*/
 vcpkg_installed/
 
+# 发行包（由 build 产物组装，见 bsd_core_release/README.md）
+bsd_core_release/
+
 # ===== CMake / 编辑器生成物 =====
 CMakeUserPresets.json
 CMakeFiles/
