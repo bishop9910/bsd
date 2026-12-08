@@ -530,6 +530,15 @@ ThreadPool        ├─ parse_magnet_uri()
 - **不能挑种子内的文件**：整包下载，没有文件选择 / 优先级接口
 - **BitTorrent 忽略 `-o` 与 `--checksum`**：多文件种子按内部目录结构落盘
 
+## 变更记录
+
+### 未发布
+
+- **修复 `--bt-proxy` 代理端口恒为 `0`**：`proxy_port` 是 int 设置，原先用 `set_str` 写入被 libtorrent 静默丢弃，HTTP tracker 因此报 `10049`、UDP tracker 报 `13`（并非权限或「代理不支持 UDP」）。现在 `apply_settings()` 之后会回读全部设置，任何一项没生效都直接报错，例如 `bt settings rejected by libtorrent: proxy_port=0 (wanted 7897)`。
+- **`--no-bt-dht` 从 no-op 变为真正生效**：`enable_dht` 是 bool 设置（默认 `true`），原先用 `set_int` 写入同样被丢弃，DHT 始终开启；2026-12-08 之前所有基于「DHT 已关闭」的观测数据作废。
+- **磁力元数据到手后不再触发 `--bt-metadata-timeout`**：计时在元数据 alert 处理后永久解除。
+- **alert 日志限流**：单个下载内出现超过 50 种 alert 类型时停止逐类型写 DEBUG，只在汇总里保留计数。
+
 ## 许可
 
 [MIT](LICENSE)
