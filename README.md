@@ -538,6 +538,7 @@ ThreadPool        ├─ parse_magnet_uri()
 - **`--no-bt-dht` 从 no-op 变为真正生效**：`enable_dht` 是 bool 设置（默认 `true`），原先用 `set_int` 写入同样被丢弃，DHT 始终开启；2026-12-08 之前所有基于「DHT 已关闭」的观测数据作废。
 - **磁力元数据到手后不再触发 `--bt-metadata-timeout`**：计时在元数据 alert 处理后永久解除。
 - **alert 日志限流**：单个下载内出现超过 50 种 alert 类型时停止逐类型写 DEBUG，只在汇总里保留计数。
+- **新增诊断行**：元数据到手后每 60 秒写一行 INFO，例如 `bt status: peers=2 seeds=1 done=917504/5897308486 rate=22196B/s`，用来区分「没有 peer」和「有 peer 但慢」；进度回调不受影响。
 
 ## 许可
 

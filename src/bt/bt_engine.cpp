@@ -42,6 +42,9 @@ namespace BSD_BT {
     constexpr auto kPollInterval     = std::chrono::milliseconds(200);
     constexpr auto kProgressInterval = std::chrono::milliseconds(500);
 
+    // How often the diagnostic "bt status:" line is written (peers/seeds/rate).
+    constexpr auto kStatusLogInterval = std::chrono::seconds(60);
+
     // Warn once when a torrent has made no progress for this long while it has
     // no peer connected. Not exposed: the user-facing knob is the opt-in
     // stall_timeout_seconds.
@@ -433,6 +436,7 @@ namespace BSD_BT {
 
       const auto started     = clock::now();
       auto       last_report = started;
+      auto       last_status = started;
       bool       finished    = false;
       bool       metadata_logged = false;
 
@@ -522,6 +526,18 @@ namespace BSD_BT {
         }
 
         const auto now = clock::now();
+        // Periodic diagnostic line (every kStatusLogInterval) so an observation
+        // run can tell "no peers" apart from "peers that are just slow". The
+        // CLI progress line only shows bytes and speed.
+        if (status.has_metadata && now - last_status >= kStatusLogInterval) {
+          last_status = now;
+          BSD_CORE::Log::info()
+            << "bt status: peers=" << status.num_peers
+            << " seeds=" << status.num_seeds
+            << " done=" << to_bytes(status.total_wanted_done)
+            << "/" << to_bytes(status.total_wanted)
+            << " rate=" << static_cast<double>(status.download_rate) << "B/s";
+        }
         if (progress && now - last_report >= kProgressInterval) {
           last_report = now;
           const std::uint64_t total =
