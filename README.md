@@ -199,7 +199,7 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 | `-d, --dir` | 下载目录 | `.` |
 | `-t, --threads` | 每个文件的并发线程数（HTTP） | `16` |
 | `-c, --continue` | 断点续传（HTTP） | `false` |
-| `--limit-rate` | 所有线程合计限速，如 `1M` / `100K` / `2G`；BT 引擎用它设置会话总速率 | `1G`（约等于不限） |
+| `--limit-rate` | 进程内所有下载合计限速，如 `1M` / `100K` / `2G`；BT 引擎用它设置会话总速率 | `1G`（约等于不限） |
 | `--retry` | 失败重试次数（仅 HTTP） | `3` |
 | `--timeout` | 请求超时（秒） | `90` |
 | `--proxy` | 代理 URL | 无 |
@@ -210,6 +210,7 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 | `--bt-max-connections` | BT 最大 peer 连接数 | `200` |
 | `--no-bt-dht` | 关闭 DHT，只靠 tracker | 开 |
 | `--bt-metadata-timeout` | 超过 N 秒拿不到 torrent 元数据就失败，`0` 表示一直等 | `0` |
+| `--bt-stall-timeout` | 载荷阶段连续 N 秒无进度且没有已连接的 peer 就失败，`0` 表示只打 WARN 不中止；失败不自动重试，已下数据保留、重跑同一链接续传 | `0` |
 | `--bt-save-path` | 种子保存目录，默认跟随 `--dir` | 无 |
 | `-s, --silent` | 静默模式 | `false` |
 | `--log-file` | 日志文件路径 | 无 |
@@ -246,9 +247,14 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 - **不用 `app` 模式**，否则 `seekp` 失效
 - 所有 worker 结束后才 `rename`，避免文件占用
 
-### 全局限速
+### 全局限速与源站准入
 
-所有 worker 共享一个 `RateLimiter`：每收到一段数据，先为这段数据在共享时间轴上预约 `bytes / limit_rate` 秒并等待。因为大家都排在同一条时间轴上，总速率就是 `--limit-rate`，而不是“每线程 × limit_rate”。等待过程是分小段 sleep 的，并且可以被取消打断。
+字节预算和源站准入都放在进程级的 `host_limiter.cpp` 里，HTTP 引擎的所有下载、所有句柄共享同一份状态（BT 引擎仍用自己的会话限速）：
+
+- **字节预算**：所有 worker 共享一条 `RateLimiter` 时间轴，每收到一段数据先为它预约 `bytes / limit_rate` 秒并等待，因此总速率是 `--limit-rate` 而不是“每线程 × limit_rate”。多个句柄设了不同限额时取最小的非零值，`0` 表示不限速且不参与比较；只协调单个进程，多个进程各算各的。
+- **每源站并发**：同一个 `scheme+host` 最多 4 个在飞请求（`kDefaultHostConcurrency`）。`dispatch()` 是一个共享队列加固定数量的 runner：只有拿到该源站空位的 runner 才会取走 chunk，等待期间不占着 chunk 睡觉；`HEAD` 也走准入。
+- **429/503 冷却**：收到 429/503 后该源站进入冷却，后续请求先等冷却结束。带 `Retry-After` 时按服务器给的秒数（或 HTTP 日期）再加最多 1 秒抖动；不带时按 2s 起、翻倍、封顶 60s 的指数退避并做 ±50% 抖动，避免同批 chunk 同时醒来再次撞墙。`HEAD` 探测最多等 3 秒，超时直接返回可重试错误。
+- **429 预算**：每个 chunk 最多收集 5 次 429/503，这些回答不计入普通的 3 次 attempt。某个 chunk 用完预算时只放弃它自己，其他 chunk 继续下完；全部结束后若有人放弃，本次下载返回可重试错误，`.part` 与 `.meta` 保留，带 `-c` 重跑只补差额。只有普通致命错误（3 次 attempt 用完、写盘失败、非 206 等）才会中止其他在飞请求。
 
 ### 断点续传
 
@@ -296,6 +302,10 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 - **不做种**：载荷下完即停，已下载的文件留在磁盘上，不会占用上行带宽。
 - **续传靠文件本身**：同一磁力链接 / 种子再次下载时 libtorrent 会校验已有文件、跳过完整分片，等价于断点续传，不产生额外的 `.meta`。
 - **元数据可能永远等不到**：没有 peer 时磁力链接会一直挂着，用 `metadata_timeout_seconds`（CLI `--bt-metadata-timeout`）设上限，超时返回不可重试错误。
+- **载荷阶段可能一直没进度**：元数据到手后，如果没有已连接的 peer、也没有进度（web seed 配了但一直失败同样算），下载会一直等下去。默认只在这种状态持续 60 秒时打一条 `bt stalled: ...` 的 WARN（只打一次），不中止；需要硬上限时用 `stall_timeout_seconds`（CLI `--bt-stall-timeout`）显式开启。计时从「torrent 曾联系上 swarm」（tracker 回过一次、出现过 peer 或进度）或添加后满 5 分钟才开始，避免冷门种子刚添加就误报（5 分钟兜底分支未纳入自动化用例，验证需要 5 分钟以上的运行）。超时返回的错误**不会自动重试**：已下载数据保留，重跑同一链接即续传。默认关闭是因为 tracker announce 间隔常在 15–30 分钟，冷门种子短时间 0 peer 属正常，默认中止会误杀健康种子。
+- **不做自动限速响应**：HTTP 引擎能精确拿到 429 并据此限制源站并发、加冷却；本引擎做不到同样的事——web seed（真正会限流载荷的地方）的 HTTP 状态码不会经 libtorrent alert 暴露出来，tracker 的 429/503 又能拿到、但它和 `connections_limit`、`download_rate_limit` 没有因果关系，降了只会让下载更慢。所以两个引擎在这方面不一致是事实决定的：本引擎只观测（`rate limit hints`、tracker / web seed 错误计数、进度）并依赖 libtorrent 自身的 tracker 与 web seed 退避，唯一的自动停止是上面的停滞检测。`listen_port` / `max_connections` / `limit_rate_bytes_per_second` 仍然完全由调用方决定。
+- **只从默认路由接口 announce**：libtorrent 把 `0.0.0.0` 展开成每个本机地址一个监听 socket，并从每个地址 announce，结果 VPN / 仅主机网卡的地址全部失败、日志被 tracker_error 填满。引擎会用 IPv4 默认路由所在地址作为 `listen_interfaces` 与 `outgoing_interfaces`，实测 tracker_error 从 4 条降到 0 条。代价是多网卡（以太网 + WiFi 同时可用）只会用默认路由那一条。
+- **IPv6 按连通性决定是否监听**：默认只绑 IPv4 默认路由所在的地址（见上一条）。启动时用一次 500ms 的 TCP 探测（`2606:4700:4700::1111:443`）判断本机是否有可用 IPv6 出口，成功才追加 `[::]`。只用地址存在性判断不可靠：带 Teredo/ISATAP/链路本地地址的主机会被误判为"有 IPv6"，随后每一条 tracker announce 都报 `unreachable`，把观测日志淹掉。探测失败的代价是这一轮只用 IPv4（安全侧）。
 
 ## 作为库使用（C API）
 
@@ -433,7 +443,8 @@ bsd-downloader/
 │   ├── log.hpp          # 日志（两个 DLL 共用实现）
 │   ├── meta.hpp         # Meta 结构 + 序列化
 │   ├── option.hpp       # Options 结构（CLI 解析实现在 src/cli）
-│   ├── rate_limiter.hpp # 全局限速
+│   ├── rate_limiter.hpp # 字节预算
+│   ├── host_limiter.hpp # 源站并发与 429 冷却
 │   ├── thread_pool.hpp  # 线程池
 │   ├── utils.hpp        # 工具函数
 │   └── version.hpp      # 版本号（两个 DLL 共用）
