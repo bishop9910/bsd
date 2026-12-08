@@ -29,6 +29,7 @@ namespace BSD_CORE {
     int                      bt_max_connections = 200;
     bool                     bt_enable_dht = true;
     int                      bt_metadata_timeout = 0;
+    int                      bt_stall_timeout = 0;
     std::string              bt_save_path;
   };
 

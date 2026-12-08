@@ -15,6 +15,7 @@ namespace BSD_BT {
     int           max_connections = 200;
     bool          enable_dht = true;
     int           metadata_timeout_seconds = 0; // 0 = wait forever
+    int           stall_timeout_seconds = 0;    // 0 = warn only, never abort
     std::uint64_t limit_rate_bytes = 0;         // 0 = unlimited
     std::string   save_path = ".";              // where the torrent is written
   };

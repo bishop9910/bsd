@@ -125,6 +125,9 @@ namespace BSD_CORE {
    app.add_option("--bt-metadata-timeout", opts.bt_metadata_timeout,
                   "Give up after N seconds without magnet metadata, 0 = wait forever")
       ->default_val(0);
+   app.add_option("--bt-stall-timeout", opts.bt_stall_timeout,
+                  "Give up after N seconds with no progress and no connected peer, 0 = warn only")
+      ->default_val(0);
    app.add_option("--bt-save-path", opts.bt_save_path,
                   "Save path for torrents, defaults to --dir");
 

@@ -29,6 +29,12 @@
  * bsd_bt_download blocks until the payload is on disk; call it from a worker
  * thread in a GUI. bsd_bt_handle_cancel() may be called from any thread.
  *
+ * Rate limiting: this engine does not throttle itself in response to server
+ * responses. A web seed's HTTP status is not observable through libtorrent
+ * alerts, and tracker rate limiting has no causal knob on the download, so the
+ * engine only reports (rate limit hints, tracker / web seed errors, progress)
+ * and leaves backoff to libtorrent. Stall detection is the only automatic stop.
+ *
  * Structs only ever grow at the end: a client built against an older header
  * keeps working because every field is read only when .struct_size covers it.
  */
@@ -52,7 +58,7 @@
 extern "C" {
 #endif
 
-#define BSD_BT_API_VERSION 1
+#define BSD_BT_API_VERSION 2
 
 typedef enum bsd_bt_status {
   BSD_BT_OK = 0,
@@ -89,6 +95,19 @@ typedef struct bsd_bt_options {
   int metadata_timeout_seconds;           /* magnet only, 0 = wait forever   */
   const char* save_path;                  /* NULL = use `dir`                */
   uint64_t limit_rate_bytes_per_second;   /* session limit, 0 = unlimited    */
+  /* Payload stall timeout, 0 = off (default). "Stalled" means: no bytes
+   * completed for N seconds while no peer is connected. A configured web seed
+   * does not suspend the check: "web seed configured" is not "web seed
+   * working", and a web seed that keeps failing is exactly the hang this is
+   * for. The clock starts only after the torrent proved it can reach the
+   * swarm (a tracker replied, or a peer/progress appeared) or 5 minutes after
+   * the torrent was added, so a freshly added cold torrent does not warn.
+   * A separate WARN is logged once after 60 s of the same condition, so a hung
+   * download is visible even with this set to 0. Libtorrent announces every
+   * 15-30 min by design, so a 0-peer torrent can be healthy for minutes; keep
+   * this opt-in. When it fires the error is NOT retried automatically: the
+   * payload is kept and re-running the same source resumes it. */
+  int stall_timeout_seconds;
 } bsd_bt_options;
 
 /* One torrent. Zero the struct, then set struct_size. */

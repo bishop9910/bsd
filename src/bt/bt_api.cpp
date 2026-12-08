@@ -164,6 +164,10 @@ bsd_bt_handle* bsd_bt_handle_create(const bsd_bt_options* options) {
     handle->options.limit_rate_bytes =
       options->limit_rate_bytes_per_second;
   }
+  if (BSD_COVERS(size, bsd_bt_options, stall_timeout_seconds)) {
+    const int timeout = options->stall_timeout_seconds;
+    handle->options.stall_timeout_seconds = timeout > 0 ? timeout : 0;
+  }
 
   return handle.release();
 }

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <map>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,12 +23,159 @@
 
 #include "log.hpp"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 namespace BSD_BT {
 
   namespace {
 
     constexpr auto kPollInterval     = std::chrono::milliseconds(200);
     constexpr auto kProgressInterval = std::chrono::milliseconds(500);
+
+    // Warn once when a torrent has made no progress for this long while it has
+    // no peer connected. Not exposed: the user-facing knob is the opt-in
+    // stall_timeout_seconds.
+    constexpr int kStallWarnSeconds = 60;
+
+    // A torrent that was just added has no peers yet and that is normal:
+    // libtorrent announces every 15-30 minutes. The stall clock therefore only
+    // starts once the torrent proved it could reach the swarm (a tracker
+    // replied, or a peer/progress showed up), and this delay is the fallback
+    // for tracker-less (DHT only) torrents that never get an announce reply.
+    // Not covered by the local tests: verifying it needs a 5+ minute run.
+    constexpr auto kStallArmDelay = std::chrono::minutes(5);
+
+    // IPv6 probe target: keep it here, not inside the probe, so swapping the
+    // endpoint is a one-line change. Any stable TCP/443 anycast address works;
+    // this one is a Cloudflare resolver.
+    constexpr const char* kIpv6ProbeHost = "2606:4700:4700::1111";
+    constexpr unsigned short kIpv6ProbePort = 443;
+
+    // Binding [::] on a host without a routable IPv6 address makes libtorrent
+    // announce over IPv6 sockets that cannot reach anything: every tracker
+    // then reports "skipping tracker announce (unreachable)" and the noise
+    // buries the real observation data.
+    //
+    // Adapter enumeration is NOT a substitute: Teredo / ISATAP / ULA
+    // addresses prove nothing about routing, and this machine has all of them,
+    // so GetAdaptersAddresses reports "IPv6 present" while every announce
+    // still fails. A UDP connect() is equally useless (the route entry exists,
+    // packets do not leave). Hence the TCP probe below: only bind [::] when a
+    // global IPv6 endpoint actually answers. The false-negative case (IPv6
+    // works but this particular endpoint is blocked) degrades to IPv4-only,
+    // which is the safe side.
+    //
+    // Cost: one TCP connect with a 500ms cap, and it runs once per process
+    // (see kIpv6Available at the call site), not once per download.
+    bool has_usable_ipv6() {
+#ifdef _WIN32
+      WSADATA wsa{};
+      ::WSAStartup(MAKEWORD(2, 2), &wsa);
+
+      const SOCKET fd = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+      if (fd == INVALID_SOCKET) return false;
+#else
+      const int fd = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+      if (fd < 0) return false;
+#endif
+
+      u_long nonblocking = 1;
+#ifdef _WIN32
+      ::ioctlsocket(fd, FIONBIO, &nonblocking);
+#else
+      ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+#endif
+
+      sockaddr_in6 target{};
+      target.sin6_family = AF_INET6;
+      target.sin6_port = htons(kIpv6ProbePort);
+
+      bool ok = false;
+      if (::inet_pton(AF_INET6, kIpv6ProbeHost, &target.sin6_addr) == 1) {
+        ::connect(fd, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+
+        fd_set write_set;
+        FD_ZERO(&write_set);
+        FD_SET(fd, &write_set);
+        timeval timeout{};
+        timeout.tv_usec = 500 * 1000;
+
+        if (::select(static_cast<int>(fd) + 1, nullptr, &write_set, nullptr,
+                     &timeout) > 0) {
+          int error = 0;
+          int length = sizeof(error);
+          ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error),
+                       &length);
+          ok = (error == 0);
+        }
+      }
+
+#ifdef _WIN32
+      ::closesocket(fd);
+#else
+      ::close(fd);
+#endif
+      return ok;
+    }
+
+
+
+    // The one interface the default route leaves through. libtorrent otherwise
+    // announces from every local address (loopback, VMware host-only, VPN
+    // adapters); trackers answer those with unreachable / timeout and the
+    // noise buries the real observation data. Binding outgoing sockets to the
+    // default-route address keeps the working path and drops the rest.
+    //
+    // Only the IPv4 default route is resolved: the IPv6 side is already gated
+    // by has_usable_ipv6(). Empty string means "could not tell" and libtorrent
+    // keeps its default (all interfaces).
+    std::string default_route_ipv4() {
+#ifdef _WIN32
+      IN_ADDR destination{};
+      if (::inet_pton(AF_INET, "8.8.8.8", &destination) != 1) return {};
+
+      DWORD best = 0;
+      if (::GetBestInterface(destination.S_un.S_addr, &best) != NO_ERROR) return {};
+
+      ULONG size = 32 * 1024;
+      std::vector<unsigned char> buffer(size);
+      auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+      const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                          GAA_FLAG_SKIP_DNS_SERVER;
+      if (::GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size) != NO_ERROR) {
+        return {};
+      }
+
+      for (auto* adapter = addrs; adapter; adapter = adapter->Next) {
+        if (adapter->IfIndex != best && adapter->Ipv6IfIndex != best) continue;
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast;
+             unicast = unicast->Next) {
+          if (unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
+          const auto* sin =
+            reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+          char text[INET_ADDRSTRLEN] = {};
+          if (::inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text))) {
+            return text;
+          }
+        }
+      }
+      return {};
+#else
+      return {};
+#endif
+    }
 
     void report(const TorrentDownload::ProgressCallback& progress,
                 std::uint64_t done, std::uint64_t total, double rate,
@@ -38,6 +188,30 @@ namespace BSD_BT {
       }
     }
 
+    // libtorrent fills error messages with OS-localized text, which turns into
+    // mojibake in a zh-CN console. Log the numeric code (always) and keep the
+    // message only when it is plain ASCII, instead of converting encodings at
+    // the logging layer.
+    bool is_plain_ascii(const std::string& text) {
+      for (unsigned char c : text) {
+        if (c < 0x20 || c > 0x7e) return false;
+      }
+      return true;
+    }
+
+    std::string describe_error(lt::error_code const& ec) {
+      std::string text = "code " + std::to_string(ec.value());
+      const std::string category = ec.category().name();
+      if (!category.empty()) text += " (" + category + ")";
+      const std::string message = ec.message();
+      if (!message.empty() && is_plain_ascii(message)) text += ": " + message;
+      return text;
+    }
+
+    std::string visible_text(const std::string& text) {
+      return is_plain_ascii(text) ? text : std::string("(non-ASCII message withheld)");
+    }
+
     std::uint64_t to_bytes(std::int64_t value) {
       return value > 0 ? static_cast<std::uint64_t>(value) : 0;
     }
@@ -46,19 +220,27 @@ namespace BSD_BT {
 
   struct TorrentDownload::Impl {
     Impl(const Options& options, SourceKind kind, const std::string& source)
-      : timeout_seconds_(options.metadata_timeout_seconds) {
+      : timeout_seconds_(options.metadata_timeout_seconds),
+        stall_timeout_seconds_(options.stall_timeout_seconds) {
 
       lt::settings_pack sp;
 
       // 2.x has a set_int overload taking the category flags directly; the
       // implicit conversion to int is gone under ABI version 2.
+      //
+      // tracker is in the mask on purpose: tracker_error_alert and
+      // url_seed_alert already arrive via error, but tracker_reply_alert and
+      // tracker_warning_alert only arrive via tracker and carry the announce
+      // interval used for rate-limit observation.
 #if LIBTORRENT_VERSION_NUM >= 20000
       sp.set_int(lt::settings_pack::alert_mask,
-                 lt::alert_category::error | lt::alert_category::status);
+                 lt::alert_category::error | lt::alert_category::status |
+                     lt::alert_category::tracker);
 #else
       sp.set_int(lt::settings_pack::alert_mask,
                  static_cast<int>(lt::alert::error_notification |
-                                  lt::alert::status_notification));
+                                  lt::alert::status_notification |
+                                  lt::alert::tracker_notification));
 #endif
       sp.set_int(lt::settings_pack::enable_dht, options.enable_dht ? 1 : 0);
       sp.set_int(lt::settings_pack::connections_limit,
@@ -66,8 +248,32 @@ namespace BSD_BT {
 
       const std::string port =
         std::to_string(std::clamp(options.listen_port, 0, 65535));
-      sp.set_str(lt::settings_pack::listen_interfaces,
-                 "0.0.0.0:" + port + ",[::]:" + port);
+
+      // Once per process: a 500ms probe before every download would tax every
+      // task on IPv4-only hosts. Consequence: a VPN / network switch after
+      // startup is not re-detected; restart the process in that case.
+      static const bool kIpv6Available = has_usable_ipv6();
+      const bool ipv6 = kIpv6Available;
+
+      // libtorrent expands "0.0.0.0" into one listen socket per local address
+      // and announces trackers from every one of them: on this machine that
+      // produced four announces, three of which can never leave (VPN and
+      // host-only adapters) and showed up as tracker errors. Listening on the
+      // default-route address keeps a single working path, which is also where
+      // outgoing sockets are bound below.
+      const std::string route = default_route_ipv4();
+      std::string interfaces =
+        (route.empty() ? std::string("0.0.0.0") : route) + ":" + port;
+      if (ipv6) interfaces += ",[::]:" + port;
+      sp.set_str(lt::settings_pack::listen_interfaces, interfaces);
+      BSD_CORE::Log::info() << "bt listen interfaces: " << interfaces
+                            << " (ipv6 " << (ipv6 ? "available" : "disabled")
+                            << ")";
+
+      if (!route.empty()) {
+        sp.set_str(lt::settings_pack::outgoing_interfaces, route);
+        BSD_CORE::Log::info() << "bt outgoing interface: " << route;
+      }
 
       if (options.limit_rate_bytes > 0) {
         const std::uint64_t limit =
@@ -114,6 +320,11 @@ namespace BSD_BT {
       bool       finished    = false;
       bool       metadata_logged = false;
 
+      // Payload stall tracking, see the block inside the loop.
+      std::uint64_t last_done = 0;
+      bool          stall_warned = false;
+      std::optional<clock::time_point> stalled_since;
+
       while (!finished) {
         if (cancel.load(std::memory_order_relaxed)) {
           torrent_.pause();
@@ -132,6 +343,65 @@ namespace BSD_BT {
             throw std::runtime_error(
               "timed out while fetching the torrent metadata, no peer answered "
               "(check the link, DHT / trackers or raise bt_metadata_timeout_seconds)");
+          }
+        }
+
+        // Payload stall: no completed bytes while no peer is connected.
+        //
+        // A configured web seed does NOT suspend this check: "url_seeds() is
+        // not empty" only means one is configured, and the case this guard
+        // exists for is exactly "web seed keeps failing, no peers". A web seed
+        // that is actually delivering shows up as progress instead.
+        //
+        // Libtorrent announces every 15-30 minutes by design, so a freshly
+        // added torrent with zero peers is normal. The clock therefore only
+        // starts once the torrent proved it could find peers (a tracker
+        // replied, or a peer/progress showed up), or after kStallArmDelay as a
+        // fallback so tracker-less (DHT only) torrents are covered too.
+        if (status.has_metadata) {
+          const std::uint64_t done = to_bytes(status.total_wanted_done);
+          // num_peers counts *connected* peers (seeds included); slots that are
+          // only queued or half-open do not count, which is what "no usable
+          // peer" means here. Web seeds are peers too: a web seed that is
+          // actually connected shows up in num_peers (and in num_seeds), so it
+          // suspends this check while it delivers; a web seed that keeps
+          // failing never establishes a connection and therefore cannot hide
+          // the stall this guard exists for. Measured with a local HTTP web
+          // seed and no BT peers: num_peers=1, num_seeds=1, done growing.
+          const int peers = status.num_peers;
+
+          if (!stall_armed_ &&
+              (announce_replied_ || peers > 0 || done > 0 ||
+               clock::now() - started >= kStallArmDelay)) {
+            stall_armed_ = true;
+          }
+
+          if (!stall_armed_) {
+            last_done = done;
+          } else if (done > last_done || peers > 0) {
+            if (done > last_done) last_done = done;
+            stalled_since.reset();
+            stall_warned = false;
+          } else {
+            if (!stalled_since) stalled_since = clock::now();
+            const auto stalled =
+              std::chrono::duration_cast<std::chrono::seconds>(
+                clock::now() - *stalled_since);
+            if (!stall_warned && stalled.count() >= kStallWarnSeconds) {
+              stall_warned = true;
+              BSD_CORE::Log::warn()
+                << "bt stalled: no progress for " << stalled.count()
+                << "s, no peers connected; consider --bt-stall-timeout=N "
+                   "or cancel";
+            }
+            if (stall_timeout_seconds_ > 0 &&
+                stalled.count() >= stall_timeout_seconds_) {
+              torrent_.pause();
+              throw std::runtime_error(
+                "stalled: no progress for " + std::to_string(stalled.count()) +
+                "s with no peers; the payload is kept, re-run to resume "
+                "(this error is not retried automatically)");
+            }
           }
         }
 
@@ -178,13 +448,88 @@ namespace BSD_BT {
         } else if (auto* error =
                      lt::alert_cast<lt::torrent_error_alert>(alert)) {
           throw std::runtime_error("torrent error: " + error->error.message());
+        } else if (auto* warning = lt::alert_cast<lt::tracker_warning_alert>(alert)) {
+          if (++tracker_warnings_ <= kMaxTrackerLogs)
+            BSD_CORE::Log::warn() << "bt tracker warning: "
+                                  << visible_text(warning->message());
+          observe_alert(alert);
+        } else if (auto* error = lt::alert_cast<lt::tracker_error_alert>(alert)) {
+          ++tracker_errors_;
+          if (tracker_errors_ <= kMaxTrackerLogs)
+            BSD_CORE::Log::warn() << "bt tracker error (times in row "
+                                  << error->times_in_row << "): "
+                                  << describe_error(error->error);
+          observe_alert(alert);
+        } else if (lt::alert_cast<lt::tracker_reply_alert>(alert)) {
+          // A tracker answered: the torrent is reachable, so the stall clock
+          // may start. DHT-only torrents are covered by kStallArmDelay.
+          announce_replied_ = true;
+          observe_alert(alert);
+        } else if (auto* seed = lt::alert_cast<lt::url_seed_alert>(alert)) {
+          ++web_seed_errors_;
+          if (web_seed_errors_ <= kMaxTrackerLogs)
+            BSD_CORE::Log::warn() << "bt web seed error: " << seed->server_url()
+                                  << " " << describe_error(seed->error);
+          observe_alert(alert);
+        } else {
+          observe_alert(alert);
         }
+      }
+    }
+
+    // P0: keep the alert stream visible without touching session settings.
+    // Tracker and web seed failures are the two places throttling shows up.
+    static constexpr int kMaxTrackerLogs = 5;
+    void observe_alert(lt::alert* alert) {
+      const int         type = alert->type();
+      const std::string name = alert->what();
+      const std::string text = alert->message();
+
+      ++alert_counts_[type];
+      if (alert_names_.find(type) == alert_names_.end()) {
+        alert_names_[type] = name;
+        BSD_CORE::Log::debug() << "bt alert: " << name << " | " << text;
+      }
+
+      const bool looks_limited = text.find("429") != std::string::npos ||
+                                 text.find("503") != std::string::npos;
+      if (looks_limited) {
+        ++rate_limit_hints_;
+        if (rate_limit_hints_ <= 3) {
+          BSD_CORE::Log::warn() << "bt rate limit hint: " << name << " | " << text;
+        }
+      }
+    }
+
+    void log_alert_summary() const {
+      if (alert_counts_.empty())
+        return;
+      BSD_CORE::Log::info() << "bt alert summary (distinct types: "
+                            << alert_counts_.size()
+                            << ", rate limit hints: " << rate_limit_hints_
+                            << ", tracker warnings: " << tracker_warnings_
+                            << ", tracker errors: " << tracker_errors_
+                            << ", web seed errors: " << web_seed_errors_ << ")";
+      for (const auto& [type, count] : alert_counts_) {
+        const auto it = alert_names_.find(type);
+        BSD_CORE::Log::info() << "  " << (it == alert_names_.end() ? "?" : it->second)
+                              << " x" << count;
       }
     }
 
     lt::session      session_;
     lt::torrent_handle torrent_;
     int              timeout_seconds_ = 0;
+    int              stall_timeout_seconds_ = 0;
+    bool             stall_armed_ = false;
+    bool             announce_replied_ = false;
+
+    std::map<int, int>         alert_counts_;
+    std::map<int, std::string> alert_names_;
+    int                        rate_limit_hints_ = 0;
+    int                        tracker_warnings_ = 0;
+    int                        tracker_errors_ = 0;
+    int                        web_seed_errors_ = 0;
   };
 
   TorrentDownload::TorrentDownload(const Options& options, SourceKind kind,
@@ -195,7 +540,13 @@ namespace BSD_BT {
   TorrentDownload::~TorrentDownload() = default;
 
   void TorrentDownload::run() {
-    impl_->run(cancel_, progress_);
+    try {
+      impl_->run(cancel_, progress_);
+    } catch (...) {
+      impl_->log_alert_summary();
+      throw;
+    }
+    impl_->log_alert_summary();
   }
 
 } // namespace BSD_BT
