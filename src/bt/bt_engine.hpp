@@ -18,6 +18,7 @@ namespace BSD_BT {
     int           stall_timeout_seconds = 0;    // 0 = warn only, never abort
     std::uint64_t limit_rate_bytes = 0;         // 0 = unlimited
     std::string   save_path = ".";              // where the torrent is written
+    std::string   proxy;                        // "" = direct, else socks5://h:p
   };
 
   // Where the torrent comes from: a magnet link or a local .torrent file.

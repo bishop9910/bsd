@@ -26,9 +26,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#include <iphlpapi.h>
 
-#pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <fcntl.h>
@@ -130,53 +128,6 @@ namespace BSD_BT {
       return ok;
     }
 
-
-
-    // The one interface the default route leaves through. libtorrent otherwise
-    // announces from every local address (loopback, VMware host-only, VPN
-    // adapters); trackers answer those with unreachable / timeout and the
-    // noise buries the real observation data. Binding outgoing sockets to the
-    // default-route address keeps the working path and drops the rest.
-    //
-    // Only the IPv4 default route is resolved: the IPv6 side is already gated
-    // by has_usable_ipv6(). Empty string means "could not tell" and libtorrent
-    // keeps its default (all interfaces).
-    std::string default_route_ipv4() {
-#ifdef _WIN32
-      IN_ADDR destination{};
-      if (::inet_pton(AF_INET, "8.8.8.8", &destination) != 1) return {};
-
-      DWORD best = 0;
-      if (::GetBestInterface(destination.S_un.S_addr, &best) != NO_ERROR) return {};
-
-      ULONG size = 32 * 1024;
-      std::vector<unsigned char> buffer(size);
-      auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-      const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                          GAA_FLAG_SKIP_DNS_SERVER;
-      if (::GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size) != NO_ERROR) {
-        return {};
-      }
-
-      for (auto* adapter = addrs; adapter; adapter = adapter->Next) {
-        if (adapter->IfIndex != best && adapter->Ipv6IfIndex != best) continue;
-        for (auto* unicast = adapter->FirstUnicastAddress; unicast;
-             unicast = unicast->Next) {
-          if (unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
-          const auto* sin =
-            reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-          char text[INET_ADDRSTRLEN] = {};
-          if (::inet_ntop(AF_INET, &sin->sin_addr, text, sizeof(text))) {
-            return text;
-          }
-        }
-      }
-      return {};
-#else
-      return {};
-#endif
-    }
-
     void report(const TorrentDownload::ProgressCallback& progress,
                 std::uint64_t done, std::uint64_t total, double rate,
                 bool finished) {
@@ -216,6 +167,79 @@ namespace BSD_BT {
       return value > 0 ? static_cast<std::uint64_t>(value) : 0;
     }
 
+    // "socks5://host:port", "socks5://user:pass@host:port", "socks4://..." or
+    // "http://...". Credentials switch SOCKS5/HTTP to the *_pw variants
+    // libtorrent requires. Malformed input throws instead of falling back to a
+    // direct connection: silently ignoring a proxy is how you end up debugging
+    // "the tracker is unreachable" for an hour.
+    struct ProxySpec {
+      int         type = 0;   // lt::settings_pack::proxy_type_t
+      std::string scheme;
+      std::string host;
+      int         port = 0;
+      std::string user;
+      std::string password;
+    };
+
+    ProxySpec parse_proxy(const std::string& text) {
+      const auto scheme_end = text.find("://");
+      if (scheme_end == std::string::npos) {
+        throw std::runtime_error("invalid proxy `" + text +
+                                 "`: expected scheme://host:port");
+      }
+
+      ProxySpec spec;
+      spec.scheme = text.substr(0, scheme_end);
+      if (spec.scheme == "socks5") {
+        spec.type = lt::settings_pack::socks5;
+      } else if (spec.scheme == "socks4") {
+        spec.type = lt::settings_pack::socks4;
+      } else if (spec.scheme == "http") {
+        spec.type = lt::settings_pack::http;
+      } else {
+        throw std::runtime_error("invalid proxy `" + text + "`: unknown scheme `" +
+                                 spec.scheme +
+                                 "` (use socks5://, socks4:// or http://)");
+      }
+
+      std::string rest = text.substr(scheme_end + 3);
+      const auto at = rest.rfind('@');
+      if (at != std::string::npos) {
+        const std::string credentials = rest.substr(0, at);
+        rest = rest.substr(at + 1);
+        const auto colon = credentials.find(':');
+        spec.user = credentials.substr(0, colon);
+        if (colon != std::string::npos) {
+          spec.password = credentials.substr(colon + 1);
+        }
+        if (spec.type == lt::settings_pack::socks5) {
+          spec.type = lt::settings_pack::socks5_pw;
+        } else if (spec.type == lt::settings_pack::http) {
+          spec.type = lt::settings_pack::http_pw;
+        }
+      }
+
+      const auto colon = rest.rfind(':');
+      if (colon == std::string::npos || colon == 0) {
+        throw std::runtime_error("invalid proxy `" + text +
+                                 "`: expected scheme://host:port");
+      }
+      spec.host = rest.substr(0, colon);
+      const std::string port_text = rest.substr(colon + 1);
+      if (port_text.empty() || port_text.size() > 5 ||
+          port_text.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::runtime_error("invalid proxy `" + text + "`: bad port `" +
+                                 port_text + "`");
+      }
+      const int port = std::stoi(port_text);
+      if (port < 1 || port > 65535) {
+        throw std::runtime_error("invalid proxy `" + text +
+                                 "`: port must be 1..65535");
+      }
+      spec.port = port;
+      return spec;
+    }
+
   } // namespace
 
   struct TorrentDownload::Impl {
@@ -249,30 +273,55 @@ namespace BSD_BT {
       const std::string port =
         std::to_string(std::clamp(options.listen_port, 0, 65535));
 
+      // A proxy replaces the listen sockets: libtorrent keeps a single
+      // proxy-facing interface and accepts no inbound connections, so the
+      // settings below would be overridden anyway.
+      const bool proxied = !options.proxy.empty();
+      if (proxied) {
+        const ProxySpec proxy = parse_proxy(options.proxy);
+        sp.set_int(lt::settings_pack::proxy_type, proxy.type);
+        sp.set_str(lt::settings_pack::proxy_hostname, proxy.host);
+        sp.set_str(lt::settings_pack::proxy_port, std::to_string(proxy.port));
+        if (!proxy.user.empty()) {
+          sp.set_str(lt::settings_pack::proxy_username, proxy.user);
+        }
+        if (!proxy.password.empty()) {
+          sp.set_str(lt::settings_pack::proxy_password, proxy.password);
+        }
+        sp.set_int(lt::settings_pack::proxy_tracker_connections, 1);
+        sp.set_int(lt::settings_pack::proxy_peer_connections, 1);
+        // Resolve hostnames through the proxy; otherwise the local resolver
+        // hands back a fake-IP placeholder that nothing can route to.
+        sp.set_int(lt::settings_pack::proxy_hostnames, 1);
+        BSD_CORE::Log::info() << "bt proxy: " << proxy.scheme << "://" << proxy.host
+                              << ":" << proxy.port
+                              << " (trackers and peers, no inbound connections)";
+      }
+
       // Once per process: a 500ms probe before every download would tax every
       // task on IPv4-only hosts. Consequence: a VPN / network switch after
       // startup is not re-detected; restart the process in that case.
       static const bool kIpv6Available = has_usable_ipv6();
-      const bool ipv6 = kIpv6Available;
 
-      // libtorrent expands "0.0.0.0" into one listen socket per local address
-      // and announces trackers from every one of them: on this machine that
-      // produced four announces, three of which can never leave (VPN and
-      // host-only adapters) and showed up as tracker errors. Listening on the
-      // default-route address keeps a single working path, which is also where
-      // outgoing sockets are bound below.
-      const std::string route = default_route_ipv4();
-      std::string interfaces =
-        (route.empty() ? std::string("0.0.0.0") : route) + ":" + port;
-      if (ipv6) interfaces += ",[::]:" + port;
-      sp.set_str(lt::settings_pack::listen_interfaces, interfaces);
-      BSD_CORE::Log::info() << "bt listen interfaces: " << interfaces
-                            << " (ipv6 " << (ipv6 ? "available" : "disabled")
-                            << ")";
+      if (!proxied) {
+        const bool ipv6 = kIpv6Available;
 
-      if (!route.empty()) {
-        sp.set_str(lt::settings_pack::outgoing_interfaces, route);
-        BSD_CORE::Log::info() << "bt outgoing interface: " << route;
+        // Deliberately no source-address binding. Pinning listen/outgoing to
+        // the IPv4 default-route address used to silence the per-adapter
+        // announces (VPN and host-only adapters produced tracker errors), but
+        // it breaks on hosts behind a fake-IP proxy: the tracker hostname
+        // resolves to a synthetic address that is only reachable through the
+        // system route, so a pinned source makes libtorrent report
+        // announce_skipped (180) for every tracker and peer discovery silently
+        // degrades to DHT only. Letting the session pick its own source keeps
+        // the proxy path working; the extra per-adapter announces only cost
+        // log noise.
+        std::string interfaces = "0.0.0.0:" + port;
+        if (ipv6) interfaces += ",[::]:" + port;
+        sp.set_str(lt::settings_pack::listen_interfaces, interfaces);
+        BSD_CORE::Log::info() << "bt listen interfaces: " << interfaces
+                              << " (ipv6 " << (ipv6 ? "available" : "disabled")
+                              << ")";
       }
 
       if (options.limit_rate_bytes > 0) {

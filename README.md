@@ -188,6 +188,9 @@ bsd ./ubuntu-24.04.torrent -d ./downloads
 
 # 种子文件 + 限定 BT 总速率
 bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
+
+# BT 走代理（fake-IP 代理下 tracker 被解析成不可路由地址时用这个）
+bsd "magnet:?xt=urn:btih:..." --bt-proxy socks5://127.0.0.1:7890
 ```
 
 ## 命令行选项
@@ -212,6 +215,7 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 | `--bt-metadata-timeout` | 超过 N 秒拿不到 torrent 元数据就失败，`0` 表示一直等 | `0` |
 | `--bt-stall-timeout` | 载荷阶段连续 N 秒无进度且没有已连接的 peer 就失败，`0` 表示只打 WARN 不中止；失败不自动重试，已下数据保留、重跑同一链接续传 | `0` |
 | `--bt-save-path` | 种子保存目录，默认跟随 `--dir` | 无 |
+| `--bt-proxy` | tracker 与 peer 流量走的代理，如 `socks5://127.0.0.1:7890`、`http://127.0.0.1:8080`，支持 `user:pass@`；设了代理就不再有入站连接 | 直连 |
 | `-s, --silent` | 静默模式 | `false` |
 | `--log-file` | 日志文件路径 | 无 |
 | `-h, --help` | 显示帮助 | — |
@@ -304,8 +308,9 @@ bsd ./ubuntu-24.04.torrent -d ./downloads --limit-rate 8M
 - **元数据可能永远等不到**：没有 peer 时磁力链接会一直挂着，用 `metadata_timeout_seconds`（CLI `--bt-metadata-timeout`）设上限，超时返回不可重试错误。
 - **载荷阶段可能一直没进度**：元数据到手后，如果没有已连接的 peer、也没有进度（web seed 配了但一直失败同样算），下载会一直等下去。默认只在这种状态持续 60 秒时打一条 `bt stalled: ...` 的 WARN（只打一次），不中止；需要硬上限时用 `stall_timeout_seconds`（CLI `--bt-stall-timeout`）显式开启。计时从「torrent 曾联系上 swarm」（tracker 回过一次、出现过 peer 或进度）或添加后满 5 分钟才开始，避免冷门种子刚添加就误报（5 分钟兜底分支未纳入自动化用例，验证需要 5 分钟以上的运行）。超时返回的错误**不会自动重试**：已下载数据保留，重跑同一链接即续传。默认关闭是因为 tracker announce 间隔常在 15–30 分钟，冷门种子短时间 0 peer 属正常，默认中止会误杀健康种子。
 - **不做自动限速响应**：HTTP 引擎能精确拿到 429 并据此限制源站并发、加冷却；本引擎做不到同样的事——web seed（真正会限流载荷的地方）的 HTTP 状态码不会经 libtorrent alert 暴露出来，tracker 的 429/503 又能拿到、但它和 `connections_limit`、`download_rate_limit` 没有因果关系，降了只会让下载更慢。所以两个引擎在这方面不一致是事实决定的：本引擎只观测（`rate limit hints`、tracker / web seed 错误计数、进度）并依赖 libtorrent 自身的 tracker 与 web seed 退避，唯一的自动停止是上面的停滞检测。`listen_port` / `max_connections` / `limit_rate_bytes_per_second` 仍然完全由调用方决定。
-- **只从默认路由接口 announce**：libtorrent 把 `0.0.0.0` 展开成每个本机地址一个监听 socket，并从每个地址 announce，结果 VPN / 仅主机网卡的地址全部失败、日志被 tracker_error 填满。引擎会用 IPv4 默认路由所在地址作为 `listen_interfaces` 与 `outgoing_interfaces`，实测 tracker_error 从 4 条降到 0 条。代价是多网卡（以太网 + WiFi 同时可用）只会用默认路由那一条。
-- **IPv6 按连通性决定是否监听**：默认只绑 IPv4 默认路由所在的地址（见上一条）。启动时用一次 500ms 的 TCP 探测（`2606:4700:4700::1111:443`）判断本机是否有可用 IPv6 出口，成功才追加 `[::]`。只用地址存在性判断不可靠：带 Teredo/ISATAP/链路本地地址的主机会被误判为"有 IPv6"，随后每一条 tracker announce 都报 `unreachable`，把观测日志淹掉。探测失败的代价是这一轮只用 IPv4（安全侧）。
+- **不绑定源接口**：监听用通配地址（`0.0.0.0`），源地址交给 libtorrent 自己选。曾试过把 `listen_interfaces` / `outgoing_interfaces` 钉在 IPv4 默认路由所在地址上，那确实能消掉「每个网卡各 announce 一次」的 tracker_error 噪音；但在用 fake-IP 代理（域名被解析成代理的占位地址、真实连接由代理接管）的机器上，钉死源地址会让 libtorrent 对每个 tracker 报 `announce_skipped`（错误码 180），peer 发现退化成只靠 DHT。两害相权，选择保留代理可用性，接受多网卡时多出的 announce 噪音。
+- **代理**：`--bt-proxy` 让 tracker 与 peer 连接都走代理，域名由代理解析，从而绕开 fake-IP 代理返回的不可路由占位地址（那会让 libtorrent 对每个 tracker 报 `announce_skipped` / 180）。SOCKS5 会用 UDP ASSOCIATE 承载 UDP tracker（需要代理支持），HTTP 代理只覆盖 TCP。代价是 libtorrent 会把监听套接字换成指向代理的单个套接字，设了代理期间**没有入站连接**，下载仍可用但 peer 会少一些。
+- **IPv6 按连通性决定是否监听**：默认只监听 IPv4 通配地址（见上一条）。启动时用一次 500ms 的 TCP 探测（`2606:4700:4700::1111:443`）判断本机是否有可用 IPv6 出口，成功才追加 `[::]`。只用地址存在性判断不可靠：带 Teredo/ISATAP/链路本地地址的主机会被误判为"有 IPv6"，随后每一条 tracker announce 都报 `unreachable`，把观测日志淹掉。探测失败的代价是这一轮只用 IPv4（安全侧）。
 
 ## 作为库使用（C API）
 

@@ -105,6 +105,7 @@ namespace {
     log_line(BSD_LOG_DEBUG, "bt_meta_timeout = " + (o.bt_metadata_timeout == 0 ? std::string("(forever)") : std::to_string(o.bt_metadata_timeout) + "s"));
     log_line(BSD_LOG_DEBUG, "bt_stall_timeout= " + (o.bt_stall_timeout == 0 ? std::string("(warn only)") : std::to_string(o.bt_stall_timeout) + "s"));
     log_line(BSD_LOG_DEBUG, "bt_save_path    = " + (o.bt_save_path.empty() ? std::string("(dir)") : o.bt_save_path));
+    log_line(BSD_LOG_DEBUG, "bt_proxy        = " + (o.bt_proxy.empty() ? std::string("(direct)") : o.bt_proxy));
     log_line(BSD_LOG_DEBUG, "===================");
   }
 
@@ -239,6 +240,7 @@ int main(int argc, char** argv) {
   bt_options.enable_dht = opts.bt_enable_dht ? 1 : 0;
   bt_options.metadata_timeout_seconds = opts.bt_metadata_timeout;
   bt_options.stall_timeout_seconds = opts.bt_stall_timeout;
+  bt_options.bt_proxy = opts.bt_proxy.empty() ? nullptr : opts.bt_proxy.c_str();
   bt_options.save_path = opts.bt_save_path.empty() ? nullptr : opts.bt_save_path.c_str();
   bt_options.limit_rate_bytes_per_second = opts.limit_rate_bytes;
 

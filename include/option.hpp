@@ -31,6 +31,7 @@ namespace BSD_CORE {
     int                      bt_metadata_timeout = 0;
     int                      bt_stall_timeout = 0;
     std::string              bt_save_path;
+    std::string              bt_proxy;
   };
 
 

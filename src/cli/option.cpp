@@ -130,6 +130,9 @@ namespace BSD_CORE {
       ->default_val(0);
    app.add_option("--bt-save-path", opts.bt_save_path,
                   "Save path for torrents, defaults to --dir");
+   app.add_option("--bt-proxy", opts.bt_proxy,
+                  "Proxy for trackers and peers, e.g. socks5://127.0.0.1:7890 "
+                  "or http://127.0.0.1:8080 (user:pass@ works too)");
 
    // ---- 日志 ----
    app.add_flag("-s,--silent",      opts.silent,   "Silent mode, no output");

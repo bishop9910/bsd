@@ -168,6 +168,10 @@ bsd_bt_handle* bsd_bt_handle_create(const bsd_bt_options* options) {
     const int timeout = options->stall_timeout_seconds;
     handle->options.stall_timeout_seconds = timeout > 0 ? timeout : 0;
   }
+  if (BSD_COVERS(size, bsd_bt_options, bt_proxy) && options->bt_proxy &&
+      *options->bt_proxy) {
+    handle->options.proxy = options->bt_proxy;
+  }
 
   return handle.release();
 }

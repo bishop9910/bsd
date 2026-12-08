@@ -108,6 +108,22 @@ typedef struct bsd_bt_options {
    * this opt-in. When it fires the error is NOT retried automatically: the
    * payload is kept and re-running the same source resumes it. */
   int stall_timeout_seconds;
+  /* Proxy for tracker and peer traffic: "socks5://127.0.0.1:7890" or
+   * "http://127.0.0.1:8080"; "user:pass@" is accepted for both. NULL or ""
+   * means a direct connection (default).
+   *
+   * This is the workaround for hosts behind a fake-IP proxy: the domain is
+   * resolved to a placeholder address that nothing can route to, libtorrent
+   * then skips every tracker announce (error 180), and peer discovery degrades
+   * to DHT only. With a proxy set, the tracker hostnames are resolved and the
+   * connections are made by the proxy, so the placeholder never has to be
+   * routable. SOCKS5 also carries UDP (UDP ASSOCIATE) when the proxy supports
+   * it, which is what UDP trackers need; HTTP proxies only cover TCP.
+   *
+   * libtorrent replaces its listen sockets with a single proxy-facing one, so
+   * no inbound peer connections arrive while a proxy is set (downloads still
+   * work, just with fewer peers). */
+  const char* bt_proxy;
 } bsd_bt_options;
 
 /* One torrent. Zero the struct, then set struct_size. */
