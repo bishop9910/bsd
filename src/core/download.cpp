@@ -52,10 +52,12 @@ namespace BSD_CORE {
       finalize();
     }catch(...){
       stop_progress();
+      log_rate_limit_summary();
       throw;
     }
 
     stop_progress();
+    log_rate_limit_summary();
 
     if(!css.empty()){
       Log::info() << "checking file hash file${" 
@@ -79,6 +81,10 @@ namespace BSD_CORE {
 
   void Downloader::prepare() {
     Log::info() << "preparing...";
+    auto lease = HostLimiter::instance().acquire(host_key_, cancel_, kHostHeadCooldownBudget);
+    if (lease.cancelled) throw RetryableError("cancelled");
+    if (lease.timed_out)
+      throw RetryableError("host is rate limited, HEAD postponed: " + host_key_.host);
     try{
       head_ = Curl::head(file_url, curl_config);
     }catch(const std::exception& e){
@@ -87,6 +93,15 @@ namespace BSD_CORE {
 
     if(is_auth_status(head_.status))
       throw AuthRequiredError(auth_required_message(head_.status));
+
+    if(head_.status == 429 || head_.status == 503) {
+      // The size probe is rejected too; open the host cooldown so the retry
+      // waits instead of hammering (B4 covers the HEAD path).
+      const std::string retry_after =
+        head_.extra.count("Retry-After") ? head_.extra.at("Retry-After") : std::string();
+      record_rate_limit(head_.status, retry_after);
+      HostLimiter::instance().on_rate_limited(host_key_, retry_after);
+    }
 
     try{
       if(file_name.empty()){
@@ -117,32 +132,130 @@ namespace BSD_CORE {
       updateMetaFile(meta_);
     }
 
-    for (auto& c : meta_.chunks) {
-      if (c.complete()) continue;
-      try{
-        futures_.push_back(tp_.submit([this, &chunk = c] {
-          download_chunk_with_retry(chunk);
-        }));
-      }catch (const std::exception&) {
-        abort_workers();
+    // P2 scheduler: a shared queue of unfinished chunks, and a fixed number of
+    // runners that only start a chunk when its host has a free in-flight slot
+    // and the chunk is past its not_before stamp. Nobody sleeps waiting for a
+    // cooldown with a chunk already in hand.
+    struct PendingChunk {
+      std::size_t index = 0;
+      std::chrono::steady_clock::time_point not_before{};
+    };
+
+    std::vector<PendingChunk> pending;
+    for (std::size_t i = 0; i < meta_.chunks.size(); ++i) {
+      if (!meta_.chunks[i].complete()) pending.push_back({i, {}});
+    }
+
+    // B5: how many 429/503 answers one chunk may collect before it is given
+    // up for this run; those answers do not consume the ordinary 3 attempts.
+    constexpr int kMaxRateLimitedAttempts = 5;
+    std::vector<int> rate_limited_attempts(meta_.chunks.size(), 0);
+
+    std::mutex queue_mutex;
+    std::condition_variable_any queue_cv;
+    std::exception_ptr first_error;
+    bool stop = false;
+    std::size_t inflight = 0;
+    std::size_t given_up = 0;
+
+    if (!pending.empty()) {
+      const std::size_t workers = std::max<std::size_t>(
+        1, std::min<std::size_t>(static_cast<std::size_t>(thread_num), pending.size()));
+
+      auto runner = [&]() {
+        for (;;) {
+          std::size_t index = 0;
+          std::shared_ptr<HostSlot> slot;
+
+          {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            for (;;) {
+              if (stop || cancelled()) return;
+              if (pending.empty() && inflight == 0) return;
+
+              const auto now = std::chrono::steady_clock::now();
+              bool picked = false;
+
+              for (auto it = pending.begin(); it != pending.end(); ++it) {
+                if (it->not_before > now) continue;
+
+                slot = HostLimiter::instance().try_acquire(host_key_);
+                if (!slot) continue;  // at the ceiling or cooling down
+
+                index = it->index;
+                pending.erase(it);
+                ++inflight;
+                picked = true;
+                break;
+              }
+
+              if (picked) break;
+              if (cancelled()) return;
+              // Periodic tick: covers slot releases (no deadline) and picks up
+              // new cooldowns; keeps cancel responsive.
+              queue_cv.wait_for(lock, kHostSchedulerTick);
+            }
+          }
+
+          try {
+            download_chunk_with_retry(meta_.chunks[index]);
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            --inflight;
+            queue_cv.notify_all();
+          } catch (const RateLimitedError&) {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            --inflight;
+            const int attempt = ++rate_limited_attempts[index];
+            if (attempt < kMaxRateLimitedAttempts) {
+              pending.push_back({index, HostLimiter::instance().next_available(host_key_)});
+              Log::debug() << "chunk [" << meta_.chunks[index].begin << ","
+                           << meta_.chunks[index].end << "] rate limited ("
+                           << attempt << "/" << kMaxRateLimitedAttempts
+                           << "), waiting for the host cooldown";
+            } else {
+              ++given_up;
+              Log::warn() << "chunk [" << meta_.chunks[index].begin << ","
+                          << meta_.chunks[index].end << "] gave up after "
+                          << kMaxRateLimitedAttempts << " rate limited answers";
+            }
+            queue_cv.notify_all();
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(queue_mutex);
+            --inflight;
+            if (!first_error) {
+              first_error = std::current_exception();
+              abort_workers();  // let the other runners abandon their transfers
+            }
+            stop = true;
+            queue_cv.notify_all();
+            return;
+          }
+        }
+      };
+
+      try {
+        for (std::size_t i = 0; i < workers; ++i) futures_.push_back(tp_.submit(runner));
+      } catch (const std::exception&) {
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex);
+          stop = true;
+        }
+        queue_cv.notify_all();
         for (auto& f : futures_) { try { f.get(); } catch (...) {} }
         futures_.clear();
         throw;
       }
-    }
 
-    std::exception_ptr first_error;
-    for (auto& f : futures_) {
-      try {
-        f.get();
-      } catch (...) {
-        if (!first_error) {
-          first_error = std::current_exception();
-          abort_workers();
+      for (auto& f : futures_) {
+        try {
+          f.get();
+        } catch (...) {
+          if (!first_error) first_error = std::current_exception();
         }
       }
+      futures_.clear();
+      stop = true;
     }
-    futures_.clear();
 
     {
       std::lock_guard<std::mutex> lock(meta_mutex_);
@@ -153,6 +266,10 @@ namespace BSD_CORE {
     }
 
     if (first_error) std::rethrow_exception(first_error);
+    if (cancelled()) throw RetryableError("cancelled");
+    if (given_up > 0)
+      throw RetryableError("server kept answering 429/503, " + std::to_string(given_up) +
+                           " chunk(s) gave up; the .part and .meta files are kept for resuming");
 
     for (auto& c : meta_.chunks) {
       if (!c.complete()) throw RetryableError("incomplete chunks after dispatch");
@@ -161,6 +278,10 @@ namespace BSD_CORE {
 
   void Downloader::recover() {
     meta_ = readMetaFile();
+    auto lease = HostLimiter::instance().acquire(host_key_, cancel_, kHostHeadCooldownBudget);
+    if (lease.cancelled) throw RetryableError("cancelled");
+    if (lease.timed_out)
+      throw RetryableError("host is rate limited, HEAD postponed: " + host_key_.host);
     head_ = Curl::head(file_url, curl_config);
 
     if(is_auth_status(head_.status))
@@ -213,6 +334,8 @@ namespace BSD_CORE {
       const std::uint64_t end = c.end;
       if (start > end) return;
 
+      // Admission is the scheduler's job now: a chunk only reaches this
+      // function while the runner holds a host slot (see dispatch()).
       const auto part_path = getPartPath();
 
       std::fstream fs(part_path, std::ios::binary | std::ios::in | std::ios::out);
@@ -237,7 +360,7 @@ namespace BSD_CORE {
             sink_error = "server returned more bytes than requested";
             return false;
           }
-          if (limiter_ && !limiter_->acquire(len, cancel_)) {
+          if (!HostLimiter::instance().limiter().acquire(len, cancel_)) {
             sink_error = "cancelled";
             return false;
           }
@@ -280,6 +403,14 @@ namespace BSD_CORE {
 
       RangeResult r = Curl::get_range(file_url, curl_config, start, end, if_range, sink);
 
+      if (r.status == 429 || r.status == 503) {
+        record_rate_limit(r.status, r.retry_after);
+        HostLimiter::instance().on_rate_limited(host_key_, r.retry_after);
+        // Not a normal chunk failure: the scheduler decides when to retry and
+        // how many rate limited answers a chunk may collect (B5).
+        throw RateLimitedError("HTTP " + std::to_string(r.status), r.retry_after);
+      }
+
       if (r.status == 200)
         throw RetryableError("server returned 200 (file changed or Range unsupported)");
       if (r.status == 416)
@@ -321,6 +452,9 @@ namespace BSD_CORE {
       try {
         download_chunk(c);
         return;
+      } catch (const RateLimitedError&) {
+        // Handled by the scheduler: it owns the 429 budget and the cooldown.
+        throw;
       } catch (const RetryableChunkError& e) {
         if (attempt >= MaxAttempts) {
           Log::error() << "chunk [" << c.begin << "," << c.end
@@ -334,6 +468,33 @@ namespace BSD_CORE {
         std::this_thread::sleep_for(std::chrono::milliseconds(500 * attempt));
       }
     }
+  }
+
+  void Downloader::record_rate_limit(long status, const std::string& retry_after) {
+    const std::string retry =
+      retry_after.empty() ? "(no Retry-After)" : retry_after;
+
+    int seen = 0;
+    if (status == 429)      seen = ++rate_limited_429_;
+    else if (status == 503) seen = ++rate_limited_503_;
+    else                    seen = ++rate_limited_other_;
+
+    if (seen == 1) {
+      Log::warn() << "rate limited by the server: HTTP " << status
+                  << " url${" << file_url << "} retry-after=" << retry;
+    } else if (seen % 10 == 0) {
+      Log::debug() << "rate limited by the server: HTTP " << status
+                   << " (count " << seen << ") retry-after=" << retry;
+    }
+  }
+
+  void Downloader::log_rate_limit_summary() const {
+    const int n429 = rate_limited_429_.load(std::memory_order_relaxed);
+    const int n503 = rate_limited_503_.load(std::memory_order_relaxed);
+    if (n429 == 0 && n503 == 0)
+      return;
+    Log::info() << "rate limit summary: 429=" << n429 << " 503=" << n503
+                << " url${" << file_url << "}";
   }
 
   Meta Downloader::readMetaFile() {

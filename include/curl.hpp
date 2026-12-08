@@ -40,6 +40,9 @@ struct RangeResult {
   long          status   = 0;
   std::uint64_t received = 0;
   std::string   content_range;
+  /* Raw Retry-After value of the response, empty when the server sent none.
+   * Kept so callers can tell a rate-limit response apart from other errors. */
+  std::string   retry_after;
 };
 
 using SinkFn = std::function<bool(const char* data, std::size_t len)>;

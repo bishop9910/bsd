@@ -32,6 +32,15 @@ namespace BSD_CORE {
 #endif
   }
 
+  void RateLimiter::set_rate(std::uint64_t bytes_per_second) {
+    rate_.store(bytes_per_second, std::memory_order_relaxed);
+#if defined(_WIN32)
+    if (bytes_per_second > 0 && !timer_period_raised_) {
+      timer_period_raised_ = (timeBeginPeriod(1) == TIMERR_NOERROR);
+    }
+#endif
+  }
+
   RateLimiter::~RateLimiter() {
 #if defined(_WIN32)
     if (timer_period_raised_) timeEndPeriod(1);

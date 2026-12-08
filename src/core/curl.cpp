@@ -214,6 +214,8 @@ namespace BSD_CORE {
     r.status        = status;
     r.received      = wctx.received;
     r.content_range = hctx.head.content_range;
+    if (auto it = hctx.head.extra.find("Retry-After"); it != hctx.head.extra.end())
+      r.retry_after = it->second;
     return r;
   }
 

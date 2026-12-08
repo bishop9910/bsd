@@ -80,7 +80,11 @@ typedef struct bsd_options {
   int retry;                              /* retries, used by clients        */
   int timeout_seconds;                    /* per request timeout, default 90 */
   int continue_download;                  /* resume from .meta/.part         */
-  uint64_t limit_rate_bytes_per_second;   /* global limit, 0 = unlimited     */
+  /* Process-wide byte budget shared by every download and every handle in
+   * this process; when several handles set a limit the smallest non-zero
+   * value wins and 0 never participates. Only one process is coordinated:
+   * separate processes get separate budgets. */
+  uint64_t limit_rate_bytes_per_second;
   const char* proxy;                      /* may be NULL                     */
   const char* user_agent;                 /* may be NULL                     */
   const char* const* headers;             /* may be NULL, UTF-8 "K: V" lines */

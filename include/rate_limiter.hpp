@@ -24,13 +24,16 @@ namespace BSD_CORE {
     RateLimiter(const RateLimiter&)            = delete;
     RateLimiter& operator=(const RateLimiter&) = delete;
 
-    std::uint64_t rate() const { return rate_; }
+    std::uint64_t rate() const { return rate_.load(std::memory_order_relaxed); }
+
+    /* The process-wide budget changes while downloads come and go (A2). */
+    void set_rate(std::uint64_t bytes_per_second);
 
     /* Returns false when the download was cancelled while waiting. */
     bool acquire(std::size_t bytes, const std::atomic<bool>& cancelled);
 
   private:
-    const std::uint64_t rate_;
+    std::atomic<std::uint64_t> rate_;
 
     std::mutex mutex_;
     std::chrono::steady_clock::time_point next_free_{};

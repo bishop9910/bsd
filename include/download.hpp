@@ -20,6 +20,7 @@
 #include "hash.hpp"
 #include "file_name.hpp"
 #include "rate_limiter.hpp"
+#include "host_limiter.hpp"
 
 namespace BSD_CORE {
 
@@ -34,6 +35,19 @@ namespace BSD_CORE {
   class RetryableChunkError : public RetryableError {
     public:
       using RetryableError::RetryableError;
+  };
+  // 429/503 from the server: the chunk must not burn its normal 3 attempts,
+  // it goes back to the P2 scheduler with a not_before stamp instead.
+  class RateLimitedError : public RetryableChunkError {
+    public:
+      RateLimitedError(std::string message, std::string retry_after)
+        : RetryableChunkError(std::move(message)),
+          retry_after_(std::move(retry_after)) {}
+
+      const std::string& retry_after() const { return retry_after_; }
+
+    private:
+      std::string retry_after_;
   };
   // 403/412 通常意味着请求缺少 token / auth / cookie。重试不会改变结果，
   // 所以继承 DownloadError（不可重试），由调用方提示用户补充凭据。
@@ -67,11 +81,12 @@ namespace BSD_CORE {
         curl_config.timeout = option.timeout;
         curl_config.user_agent = option.user_agent;
 
-        // The rate limit is enforced globally in the sink by one shared
-        // limiter; the per-connection CURLOPT limit is deliberately not used
-        // any more (it would multiply the limit by the thread count).
+        // The rate limit is process-wide now: the byte pacer and the per-host
+        // admission live in HostLimiter, so several downloads and several
+        // bsd_core handles share one budget (A1/A2).
+        host_key_ = host_key_for_url(file_url);
         if(option.limit_rate_bytes > 0){
-          limiter_ = std::make_shared<RateLimiter>(option.limit_rate_bytes);
+          HostLimiter::instance().set_limit(this, option.limit_rate_bytes);
         }
 
         file_url_md5_hex = md5_hex(file_url);
@@ -79,6 +94,7 @@ namespace BSD_CORE {
 
       ~Downloader(){
         stop_progress();
+        HostLimiter::instance().clear_limit(this);
       };
 
       void set_progress_callback(ProgressCallback cb) { progress_cb_ = std::move(cb); }
@@ -138,6 +154,14 @@ namespace BSD_CORE {
       void download_chunk(Chunk& c);
       void download_chunk_with_retry(Chunk& c);
 
+      // Rate-limit observation (P0): counts and log lines only, the retry
+      // policy itself is unchanged.
+      std::atomic<int> rate_limited_429_{0};
+      std::atomic<int> rate_limited_503_{0};
+      std::atomic<int> rate_limited_other_{0};
+      void record_rate_limit(long status, const std::string& retry_after);
+      void log_rate_limit_summary() const;
+
       void updateMetaFile(const Meta& m);
       Meta readMetaFile();
 
@@ -149,7 +173,7 @@ namespace BSD_CORE {
       std::thread progress_thread_;
       ProgressCallback progress_cb_;
       const std::atomic<bool>* external_cancel_ = nullptr;
-      std::shared_ptr<RateLimiter> limiter_;
+      HostKey host_key_;
 
       void start_progress();
       void stop_progress();

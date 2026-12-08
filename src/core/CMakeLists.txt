@@ -9,6 +9,7 @@ set(SOURCES
   hash.cpp
   chunk.cpp
   rate_limiter.cpp
+  host_limiter.cpp
   c_api.cpp
 )
 
