@@ -266,7 +266,7 @@ namespace BSD_BT {
                                   lt::alert::status_notification |
                                   lt::alert::tracker_notification));
 #endif
-      sp.set_int(lt::settings_pack::enable_dht, options.enable_dht ? 1 : 0);
+      sp.set_bool(lt::settings_pack::enable_dht, options.enable_dht);
       sp.set_int(lt::settings_pack::connections_limit,
                  std::clamp(options.max_connections, 8, 2000));
 
@@ -277,22 +277,26 @@ namespace BSD_BT {
       // proxy-facing interface and accepts no inbound connections, so the
       // settings below would be overridden anyway.
       const bool proxied = !options.proxy.empty();
+      ProxySpec proxy{};
       if (proxied) {
-        const ProxySpec proxy = parse_proxy(options.proxy);
+        proxy = parse_proxy(options.proxy);
         sp.set_int(lt::settings_pack::proxy_type, proxy.type);
         sp.set_str(lt::settings_pack::proxy_hostname, proxy.host);
-        sp.set_str(lt::settings_pack::proxy_port, std::to_string(proxy.port));
+        // proxy_port is an int setting; setting it as a string is silently
+        // dropped and the session then dials port 0, which surfaces as
+        // WSAEADDRNOTAVAIL (10049) before any connection is attempted.
+        sp.set_int(lt::settings_pack::proxy_port, proxy.port);
         if (!proxy.user.empty()) {
           sp.set_str(lt::settings_pack::proxy_username, proxy.user);
         }
         if (!proxy.password.empty()) {
           sp.set_str(lt::settings_pack::proxy_password, proxy.password);
         }
-        sp.set_int(lt::settings_pack::proxy_tracker_connections, 1);
-        sp.set_int(lt::settings_pack::proxy_peer_connections, 1);
+        sp.set_bool(lt::settings_pack::proxy_tracker_connections, true);
+        sp.set_bool(lt::settings_pack::proxy_peer_connections, true);
         // Resolve hostnames through the proxy; otherwise the local resolver
         // hands back a fake-IP placeholder that nothing can route to.
-        sp.set_int(lt::settings_pack::proxy_hostnames, 1);
+        sp.set_bool(lt::settings_pack::proxy_hostnames, true);
         BSD_CORE::Log::info() << "bt proxy: " << proxy.scheme << "://" << proxy.host
                               << ":" << proxy.port
                               << " (trackers and peers, no inbound connections)";
@@ -332,6 +336,69 @@ namespace BSD_BT {
       }
 
       session_.apply_settings(sp);
+
+      // Read back what the session accepted. apply_settings() silently drops a
+      // value whose type doesn't match the setting key: the proxy port used to
+      // be written as a string, kept its default of 0, and every tracker dial
+      // failed with WSAEADDRNOTAVAIL (10049) before the proxy was contacted.
+      // Verify the settings that decide behaviour instead of trusting the call.
+      {
+        const lt::settings_pack applied = session_.get_settings();
+        std::string mismatch;
+        const auto note = [&mismatch](const char* name, const std::string& got,
+                                      const std::string& want) {
+          if (!mismatch.empty()) mismatch += "; ";
+          mismatch += std::string(name) + "=" + got + " (wanted " + want + ")";
+        };
+        const auto check_int = [&](int key, int want, const char* name) {
+          const int got = applied.get_int(key);
+          if (got != want) note(name, std::to_string(got), std::to_string(want));
+        };
+        const auto check_bool = [&](int key, bool want, const char* name) {
+          const bool got = applied.get_bool(key);
+          if (got != want) note(name, got ? "1" : "0", want ? "1" : "0");
+        };
+        const auto check_str = [&](int key, const std::string& want, const char* name) {
+          const std::string got = applied.get_str(key);
+          if (got != want) note(name, "`" + got + "`", "`" + want + "`");
+        };
+
+        check_bool(lt::settings_pack::enable_dht, options.enable_dht, "enable_dht");
+        check_int(lt::settings_pack::connections_limit,
+                  std::clamp(options.max_connections, 8, 2000), "connections_limit");
+#if LIBTORRENT_VERSION_NUM >= 20000
+        check_int(lt::settings_pack::alert_mask,
+                  static_cast<int>(static_cast<std::uint32_t>(
+                    lt::alert_category::error | lt::alert_category::status |
+                    lt::alert_category::tracker)),
+                  "alert_mask");
+#endif
+        if (options.limit_rate_bytes > 0) {
+          check_int(lt::settings_pack::download_rate_limit,
+                    static_cast<int>(
+                      std::min<std::uint64_t>(options.limit_rate_bytes, 0x7fffffffULL)),
+                    "download_rate_limit");
+        }
+        if (proxied) {
+          check_int(lt::settings_pack::proxy_type, proxy.type, "proxy_type");
+          check_str(lt::settings_pack::proxy_hostname, proxy.host, "proxy_hostname");
+          check_int(lt::settings_pack::proxy_port, proxy.port, "proxy_port");
+          check_bool(lt::settings_pack::proxy_tracker_connections, true,
+                     "proxy_tracker_connections");
+          check_bool(lt::settings_pack::proxy_peer_connections, true,
+                     "proxy_peer_connections");
+          check_bool(lt::settings_pack::proxy_hostnames, true, "proxy_hostnames");
+          if (!proxy.user.empty()) {
+            check_str(lt::settings_pack::proxy_username, proxy.user, "proxy_username");
+          }
+          if (!proxy.password.empty()) {
+            check_str(lt::settings_pack::proxy_password, proxy.password, "proxy_password");
+          }
+        }
+        if (!mismatch.empty()) {
+          throw std::runtime_error("bt settings rejected by libtorrent: " + mismatch);
+        }
+      }
 
       lt::error_code ec;
       lt::add_torrent_params params;
