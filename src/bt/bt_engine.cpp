@@ -451,7 +451,7 @@ namespace BSD_BT {
 
         const lt::torrent_status status = torrent_.status();
 
-        if (!status.has_metadata && timeout_seconds_ > 0) {
+        if (!status.has_metadata && !metadata_logged && timeout_seconds_ > 0) {
           const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
             clock::now() - started);
           if (elapsed.count() >= timeout_seconds_) {
@@ -596,6 +596,10 @@ namespace BSD_BT {
     // P0: keep the alert stream visible without touching session settings.
     // Tracker and web seed failures are the two places throttling shows up.
     static constexpr int kMaxTrackerLogs = 5;
+    // A run with a few dozen distinct alert types is normal (one per event
+    // kind); a runaway session can emit hundreds. Past this many types the
+    // per-type log line is dropped and the summary lists counts only.
+    static constexpr std::size_t kMaxAlertTypes = 50;
     void observe_alert(lt::alert* alert) {
       const int         type = alert->type();
       const std::string name = alert->what();
@@ -603,8 +607,15 @@ namespace BSD_BT {
 
       ++alert_counts_[type];
       if (alert_names_.find(type) == alert_names_.end()) {
-        alert_names_[type] = name;
-        BSD_CORE::Log::debug() << "bt alert: " << name << " | " << text;
+        if (alert_names_.size() < kMaxAlertTypes) {
+          alert_names_[type] = name;
+          BSD_CORE::Log::debug() << "bt alert: " << name << " | " << text;
+        } else if (!alert_logging_capped_) {
+          alert_logging_capped_ = true;
+          BSD_CORE::Log::info()
+            << "bt alert stream has more than " << kMaxAlertTypes
+            << " distinct types, per-type logging disabled (summary keeps counts)";
+        }
       }
 
       const bool looks_limited = text.find("429") != std::string::npos ||
@@ -626,6 +637,11 @@ namespace BSD_BT {
                             << ", tracker warnings: " << tracker_warnings_
                             << ", tracker errors: " << tracker_errors_
                             << ", web seed errors: " << web_seed_errors_ << ")";
+      if (alert_logging_capped_) {
+        BSD_CORE::Log::info() << "  (more than " << kMaxAlertTypes
+                              << " distinct alert types, per-type lines suppressed)";
+        return;
+      }
       for (const auto& [type, count] : alert_counts_) {
         const auto it = alert_names_.find(type);
         BSD_CORE::Log::info() << "  " << (it == alert_names_.end() ? "?" : it->second)
@@ -646,6 +662,7 @@ namespace BSD_BT {
     int                        tracker_warnings_ = 0;
     int                        tracker_errors_ = 0;
     int                        web_seed_errors_ = 0;
+    bool                       alert_logging_capped_ = false;
   };
 
   TorrentDownload::TorrentDownload(const Options& options, SourceKind kind,
