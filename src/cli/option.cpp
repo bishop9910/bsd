@@ -14,19 +14,20 @@
 
 namespace {
 
-  // `-v` names every file of the composition point and shows the version plus
-  // the SHA-256 of the file actually loaded, so a stale DLL next to bsd.exe
-  // cannot pass as the build that was printed.
+  // `-v` names every file of the composition point. Beta builds also print the
+  // SHA-256 of the file actually loaded, so a stale DLL next to bsd.exe cannot
+  // pass as the build that was printed; releases print the plain version.
   std::string cli_version() {
     std::string v = std::to_string(BSD_CORE::version_major) + "." +
                     std::to_string(BSD_CORE::version_minor) + "." +
                     std::to_string(BSD_CORE::version_patch) + "+" +
                     std::to_string(BSD_CORE::build_version);
-    if (BSD_CORE::is_beta) v += "(beta)";
-    v += "-[SHA256:" +
-         BSD_CORE::module_sha256_or_unavailable(
-             reinterpret_cast<const void*>(&cli_version)) +
-         "]";
+    if (BSD_CORE::is_beta) {
+      v += "(beta)-[SHA256:" +
+           BSD_CORE::module_sha256_or_unavailable(
+               reinterpret_cast<const void*>(&cli_version)) +
+           "]";
+    }
     return v;
   }
 

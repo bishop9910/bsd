@@ -219,7 +219,7 @@ bsd "magnet:?xt=urn:btih:..." --bt-proxy socks5://127.0.0.1:7890
 | `-s, --silent` | 静默模式 | `false` |
 | `--log-file` | 日志文件路径 | 无 |
 | `-h, --help` | 显示帮助 | — |
-| `-v, --version` | 显示 `bsd_core.dll`、`bsd_bt.dll`、`bsd.exe` 三行，各带版本与 SHA-256 | — |
+| `-v, --version` | 显示 `bsd_core.dll`、`bsd_bt.dll`、`bsd.exe` 三行版本；beta 版额外带各自文件的 SHA-256 | — |
 
 ## 工作原理
 

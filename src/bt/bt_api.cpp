@@ -96,12 +96,14 @@ const char* bsd_bt_version(void) {
                     std::to_string(BSD_CORE::build_version);
     if (BSD_CORE::is_beta) v += "(beta)";
     v += std::string("-[libtorrent:") + LIBTORRENT_VERSION + "]";
-    // Fingerprint of bsd_bt.dll itself, next to the libtorrent version it was
-    // built against.
-    v += std::string("-[SHA256:") +
-         BSD_CORE::module_sha256_or_unavailable(
-             reinterpret_cast<const void*>(&bsd_bt_version)) +
-         "]";
+    if (BSD_CORE::is_beta) {
+      // Fingerprint of bsd_bt.dll itself, next to the libtorrent version it was
+      // built against. Beta builds only.
+      v += std::string("-[SHA256:") +
+           BSD_CORE::module_sha256_or_unavailable(
+               reinterpret_cast<const void*>(&bsd_bt_version)) +
+           "]";
+    }
     return v;
   }();
   return value.c_str();
