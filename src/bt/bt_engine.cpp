@@ -58,6 +58,13 @@ namespace BSD_BT {
     // Not covered by the local tests: verifying it needs a 5+ minute run.
     constexpr auto kStallArmDelay = std::chrono::minutes(5);
 
+    // Metadata phase: while a magnet's .torrent is still being fetched nothing
+    // else can be logged, so "every tracker timed out" looked exactly like a
+    // silent hang. Warn after this delay, then repeat every interval. Not
+    // fatal: metadata_timeout_seconds stays the only bound, and it is opt-in.
+    constexpr auto kMetadataWarnDelay    = std::chrono::seconds(60);
+    constexpr auto kMetadataWarnInterval = std::chrono::minutes(5);
+
     // IPv6 probe target: keep it here, not inside the probe, so swapping the
     // endpoint is a one-line change. Any stable TCP/443 anycast address works;
     // this one is a Cloudflare resolver.
@@ -439,6 +446,7 @@ namespace BSD_BT {
       auto       last_status = started;
       bool       finished    = false;
       bool       metadata_logged = false;
+      std::optional<clock::time_point> last_metadata_warn;
 
       // Payload stall tracking, see the block inside the loop.
       std::uint64_t last_done = 0;
@@ -464,6 +472,34 @@ namespace BSD_BT {
               "timed out while fetching the torrent metadata, no peer answered "
               "(check the link, DHT / trackers or raise bt_metadata_timeout_seconds)");
           }
+        }
+
+        // Metadata phase watchdog: report *why* nothing is happening, without
+        // stopping anything. Two cases, because they need different fixes:
+        // no tracker answered at all (network / proxy / dead tracker), versus
+        // trackers answered but returned no peer (cold swarm / defunct info
+        // hash). Aligned with the stall arm rule: silence only becomes news
+        // once the engine had a chance to reach the swarm.
+        if (!status.has_metadata && !metadata_logged &&
+            clock::now() - started >= kMetadataWarnDelay &&
+            (!last_metadata_warn ||
+             clock::now() - *last_metadata_warn >= kMetadataWarnInterval)) {
+          last_metadata_warn = clock::now();
+          const auto waited  = std::chrono::duration_cast<std::chrono::seconds>(
+            clock::now() - started);
+          std::string reason;
+          if (!announce_replied_) {
+            reason = tracker_errors_ > 0
+                       ? "no tracker answered yet (" +
+                           std::to_string(tracker_errors_) + " tracker error(s))"
+                       : "no tracker replied yet";
+          } else {
+            reason = "trackers answered but no peer connected";
+          }
+          BSD_CORE::Log::warn()
+            << "bt metadata: still fetching the torrent after " << waited.count()
+            << "s, " << reason
+            << "; still waiting (--bt-metadata-timeout bounds this)";
         }
 
         // Payload stall: no completed bytes while no peer is connected.

@@ -539,6 +539,7 @@ ThreadPool        ├─ parse_magnet_uri()
 - **磁力元数据到手后不再触发 `--bt-metadata-timeout`**：计时在元数据 alert 处理后永久解除。
 - **alert 日志限流**：单个下载内出现超过 50 种 alert 类型时停止逐类型写 DEBUG，只在汇总里保留计数。
 - **新增诊断行**：元数据到手后每 60 秒写一行 INFO，例如 `bt status: peers=2 seeds=1 done=917504/5897308486 rate=22196B/s`，用来区分「没有 peer」和「有 peer 但慢」；进度回调不受影响。
+- **新增元数据阶段 WARN**：磁力还在抓元数据、且已经等了 60 秒时，按两种失败分别写一条 WARN（之后每 5 分钟重复一次，只告警不中止）：`no tracker answered yet (N tracker error(s))` 表示 tracker 全都没回（网络/代理/tracker 挂了），`trackers answered but no peer connected` 表示 tracker 回了但没给 peer（冷门 swarm 或失效 infohash）。硬上限仍然只有 `bt_metadata_timeout_seconds`。
 
 ## 许可
 
