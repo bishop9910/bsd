@@ -532,7 +532,15 @@ ThreadPool        ├─ parse_magnet_uri()
 
 ## 变更记录
 
-### 未发布
+### 0.2.4（2026-12-09）
+
+首个把 HTTP 与 BitTorrent 拆成两个独立 DLL 发布的版本，同时引入 HTTP 侧的源站准入与进程级限速。
+
+- **双引擎拆分为独立 DLL**：`bsd_core.dll` 只做 HTTP/HTTPS，`bsd_bt.dll` 只做 BitTorrent（磁力链接与本地 `.torrent`）；两个 DLL 互不依赖，`bsd.exe` 是唯一组合点，也可以只分发其中一个。
+- **HTTP 源站准入**：每个源站最多 4 个分片在飞；429/503 按 `Retry-After`（缺失时 2s 起指数退避，上限 60s，带抖动）冷却，同源站的所有请求共享冷却，冷却期间分片进入延迟队列而不是占住线程；每分片最多 5 次 429/503，耗尽只放弃该分片、其余继续，`.part` 与 `.meta` 保留可续传。
+- **进程级限速**：`limit_rate_bytes_per_second` 从「每个下载一份预算」改为进程共享，多个 handle 取最小非零值。
+- **BitTorrent**：`--bt-proxy`（socks5 / socks4 / http，支持 `user:pass`）、元数据阶段 WARN、每分钟一行的 `bt status`、停滞检测 `--bt-stall-timeout`。
+- **验收**：6.48 GB 的 Ubuntu ISO 经代理下载，SHA256 与官方 `SHA256SUMS` 一致；Ctrl+C 后 `-c` 续传成功；`--limit-rate 2M` 实测约 2 MB/s。
 
 - **修复 `--bt-proxy` 代理端口恒为 `0`**：`proxy_port` 是 int 设置，原先用 `set_str` 写入被 libtorrent 静默丢弃，HTTP tracker 因此报 `10049`、UDP tracker 报 `13`（并非权限或「代理不支持 UDP」）。现在 `apply_settings()` 之后会回读全部设置，任何一项没生效都直接报错，例如 `bt settings rejected by libtorrent: proxy_port=0 (wanted 7897)`。
 - **`--no-bt-dht` 从 no-op 变为真正生效**：`enable_dht` 是 bool 设置（默认 `true`），原先用 `set_int` 写入同样被丢弃，DHT 始终开启；2026-12-08 之前所有基于「DHT 已关闭」的观测数据作废。
