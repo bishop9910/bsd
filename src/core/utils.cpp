@@ -51,12 +51,14 @@ namespace BSD_CORE {
     }
     ver_s << "+" << build_version;
     if(is_beta){
-      // Fingerprint of bsd_core.dll itself: lets a caller confirm which build
-      // of the library is actually loaded next to bsd.exe.
-      ver_s << "(beta)" << "-" << "[SHA256:"
-            << module_sha256_or_unavailable(reinterpret_cast<const void*>(&versionToString))
-            << "]";
+      ver_s << "(beta)";
     }
+    // Fingerprint of bsd_core.dll itself: lets a caller confirm which build of
+    // the library is actually loaded next to bsd.exe. Kept for released builds
+    // too, so the three version lines always carry a SHA-256.
+    ver_s << "-" << "[SHA256:"
+          << module_sha256_or_unavailable(reinterpret_cast<const void*>(&versionToString))
+          << "]";
     return ver_s.str();
   }
 
