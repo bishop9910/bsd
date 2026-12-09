@@ -23,6 +23,17 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
+    - name: Enable vcpkg binary cache
+      run: echo "VCPKG_BINARY_SOURCES=clear;x-gha,readwrite" >> "$GITHUB_ENV"
+      shell: bash
+
+    - name: Cache vcpkg downloads
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/vcpkg/downloads
+        key: vcpkg-downloads-${{ matrix.preset }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+        restore-keys: vcpkg-downloads-${{ matrix.preset }}-
+
     - name: Setup vcpkg
       uses: lukka/run-vcpkg@v11
       with:
@@ -39,18 +50,57 @@ jobs:
       run: cmake --build --preset ${{ matrix.preset }}
 
     - name: Test
-      run: ctest --preset ${{ matrix.preset }}
+      # There are no ctest cases yet; --no-tests=ignore keeps the step honest
+      # instead of failing on an empty test suite.
+      run: ctest --preset ${{ matrix.preset }} --no-tests=ignore
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v4
       with:
         name: build-${{ matrix.preset }}
         path: |
-          build/${{ matrix.preset }}/**
-          !build/${{ matrix.preset }}/CMakeFiles/**
-          !build/${{ matrix.preset }}/**/*.o
-          !build/${{ matrix.preset }}/**/*.obj
-          !build/${{ matrix.preset }}/**/*.a
-          !build/${{ matrix.preset }}/**/*.lib
+          build/${{ matrix.preset }}/src/core/*
+          build/${{ matrix.preset }}/src/bt/*
+          build/${{ matrix.preset }}/src/cli/Release/*
+          build/${{ matrix.preset }}/src/cli/bsd
+          build/${{ matrix.preset }}/src/cli/bsd.exe
+          !build/${{ matrix.preset }}/**/CMakeFiles/**
           !build/${{ matrix.preset }}/**/vcpkg_installed/**
         if-no-files-found: warn
+
+  # The BitTorrent engine lives in its own DLL and is only built when the
+  # `magnet` vcpkg feature is on, so the main matrix above never compiles it.
+  # This job keeps src/bt/ compiling; it is informational because building
+  # libtorrent + boost from source on a cold cache can take tens of minutes.
+  bit-torrent:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Enable vcpkg binary cache
+      run: echo "VCPKG_BINARY_SOURCES=clear;x-gha,readwrite" >> "$GITHUB_ENV"
+      shell: bash
+
+    - name: Cache vcpkg downloads
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/vcpkg/downloads
+        key: vcpkg-downloads-bt-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+        restore-keys: vcpkg-downloads-bt-
+
+    - name: Setup vcpkg
+      uses: lukka/run-vcpkg@v11
+      with:
+        vcpkgDirectory: '${{ github.workspace }}/vcpkg'
+
+    - name: Configure with the BitTorrent engine
+      run: cmake --preset gcc -DVCPKG_MANIFEST_FEATURES=magnet
+
+    - name: Build with the BitTorrent engine
+      run: cmake --build --preset gcc
+
+    - name: Check both engines were produced
+      run: |
+        ls -l build/gcc/src/core/libbsd_core.so build/gcc/src/bt/libbsd_bt.so
